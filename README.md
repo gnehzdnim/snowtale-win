@@ -1,67 +1,105 @@
-# SnowTale for Windows (port)
+# SnowTale for Windows（非官方移植）
 
-A Windows port of the macOS [SnowTale](https://github.com/zeyu-snowtale/SnowTale)
-desktop snow overlay, written in Rust with DirectComposition + Direct2D.
+> **原版是一个 macOS 桌面下雪应用。**
+> SnowTale 由 [Shi Yike 与 SnowTale Contributors](https://github.com/zeyu-snowtale/SnowTale)
+> 开发，运行在 macOS 上，代码以 MIT 协议开源。
+>
+> 本仓库是**基于原项目源码制作的 Windows 版本**（社区/个人移植，非官方），
+> 使用 Rust + DirectComposition/Direct2D 重写了平台层与渲染层，
+> 保留原版的视觉设计、物理参数与交互思路。原项目：
+> <https://github.com/zeyu-snowtale/SnowTale>
 
-## Features
+## 功能
 
-- Transparent, click-through, always-on-top overlay covering the work area
-- 1000 snowflakes in three depth layers with wind sway
-- Snow accumulates on ordinary window tops and along the taskbar top edge;
-  fast window drags shake it off
-- Snowballs roll along snow bands as the cursor moves, collect snow and grow,
-  push each other, fall off window edges, can be grabbed and thrown with the
-  mouse, and three-ball stacks turn into decorated snowmen
-- String lights under the screen top and on window tops (twinkling, brighter
-  near the cursor)
-- Two Christmas trees standing on the ground snow, with gifts and a glowing
-  star; clicking a tree shakes it
-- Occasional shooting stars; Santa's sleigh crosses the sky and drops
-  clickable gifts
-- An automatic snowplow periodically clears the snowiest window
-- Two desktop buddies (puppy and penguin) walking the bottom edge; drag them
-  around and they float down on a parachute
-- Tray icon, Ctrl+Alt+Q to quit, idle frame-rate drop, live FPS/CPU/GPU/memory
-  readout in the log and on screen
+- 透明、点击穿透、始终置顶的桌面覆盖层（覆盖工作区，可切换整屏）
+- 1000 片三层景深雪花，带风向摆动
+- 普通窗口顶部与任务栏上沿积雪；快速拖动窗口会把积雪震落
+- 雪球：鼠标沿雪带移动即可滚动雪球，雪球会收集积雪变大、互相推挤、
+  从窗口边缘滚落；可以按住抓起、甩出，三只雪球会叠成戴帽子围巾的雪人
+- 屏幕顶部与窗口上沿的圣诞彩灯串（会闪烁，鼠标靠近变亮）
+- 地面左右两棵圣诞树，点击会摇晃并掉下可点击收集的礼物
+- 偶尔划过的流星；圣诞老人雪橇定时横穿天空并投下礼物
+- 自动铲雪车会沿雪最厚的窗口行驶、把积雪推成雪浪
+- 四位桌面伙伴（小狗、企鹅、小麋鹿、姜饼人）沿底部雪面行走，
+  可以抓起拖动，松手后撑降落伞缓缓落下
+- 托盘图标、Ctrl+Alt+Q 退出、空闲自动降帧、屏幕左上角实时 FPS/CPU/GPU/内存
 
-## Controls
+## 使用
 
-- **Ctrl+Alt+Q** – quit
-- Tray icon: left click pause/resume, right click menu
-- Move the cursor along a window's snow band to roll a snowball; press on a
-  snowball to grab it and release to throw it
-- Click a dropped gift to collect it; click a tree to shake it
+双击 `snowtale-win.exe` 即可，无需安装。
 
-## Build
+| 操作 | 说明 |
+|---|---|
+| Ctrl+Alt+Q | 退出 |
+| 托盘 ❄ 左键 | 暂停 / 继续 |
+| 托盘 ❄ 右键 | 菜单（退出等） |
+| 鼠标沿窗口顶部雪带左右移动 | 滚出雪球、收集积雪 |
+| 按住雪球拖动 / 松开 | 抓取 / 抛掷 |
+| 点击礼物 | 收集 |
+| 点击圣诞树 | 摇树，掉礼物 |
+| 按住伙伴拖动 | 抓起伙伴，松手撑伞降落 |
 
-Requires `rustup` with the GNU toolchain and the WinLibs mingw64 binutils.
-Double-click `build.bat`, or:
+> 托盘图标可能默认收在任务栏右侧的 “^” 溢出区里，把它拖到常显区域即可。
+
+## 分享给别人
+
+- **只需要发送 `snowtale-win.exe` 这一个文件**（约 450 KB）。
+- 目标机器要求：**64 位 Windows 10 / 11**。不依赖 VC++ 运行库、MinGW 运行库或 WebView2。
+- exe 未做代码签名，首次运行 Windows SmartScreen 会提示
+  “Windows 已保护你的电脑”——点击“更多信息 → 仍要运行”即可。
+- 个别杀毒软件可能对新的未签名程序报警，添加信任即可。
+- 程序会在 exe 同目录写 `snowtale.log`；如果放在只读目录（如 Program Files），
+  日志会被静默跳过，不影响运行。
+- 多显示器与高 DPI 已支持；设置暂时不会持久化（每次启动用默认值）。
+
+## 构建
+
+需要 Rust 工具链（`rustup`，GNU 目标）和 MinGW-w64 的 binutils：
 
 ```
 cargo build --release --bin snowtale-win
 ```
 
-The exe is `target/release/snowtale-win.exe` (no runtime dependencies).
+或者直接双击 `build.bat`。产物为 `target/release/snowtale-win.exe`。
 
-## Debug flags
+## 调试参数
 
-`--seconds N` auto-quit, `--count N` flake count, `--fps N` target frame rate,
-`--small` render into a small window, `--full` cover the whole monitor
-(including taskbar), `--clear-only` skip drawing, `--red` solid red test frame.
-
-## Architecture
-
-| File | Purpose |
+| 参数 | 说明 |
 |---|---|
-| `src/main.rs` | window/class, tray, hotkeys, mouse hook thread, frame loop |
-| `src/render.rs` | D3D11/D2D/DComp surfaces and all drawing |
-| `src/snow.rs` | snowflake simulation, landing on snow surfaces |
-| `src/windows.rs` | window enumeration, piles, ground pile, occlusion |
-| `src/balls.rs` | rolling / falling / stacked snowballs |
-| `src/stats.rs` | FPS, process CPU/memory, GPU via PDH |
-| `src/tray.rs` | generated tray icon |
+| `--seconds N` | N 秒后自动退出（自测用） |
+| `--count N` | 雪花数量（默认 1000） |
+| `--fps N` | 目标帧率（默认 60） |
+| `--small` | 只在小窗口里渲染（调试用） |
+| `--full` | 覆盖整个显示器（含任务栏），默认只覆盖工作区 |
+| `--clear-only` / `--red` | 只清屏 / 纯红测试帧 |
 
-Important: keep the DirectComposition/Direct2D initialization order in
-`Surface::new`. Creating the D2D device/target before the composition target
-is wired up yields a window that Present reports as successful but that never
-shows anything.
+## 代码结构
+
+| 文件 | 作用 |
+|---|---|
+| `src/main.rs` | 窗口、托盘、热键、鼠标钩子线程、主循环 |
+| `src/render.rs` | D3D11/D2D/DComp 合成与全部绘制 |
+| `src/snow.rs` | 雪花模拟与落到雪面的判定 |
+| `src/windows.rs` | 窗口枚举、窗口顶部雪堆、地面雪堆、遮挡 |
+| `src/balls.rs` | 雪球滚动 / 下落 / 堆叠 |
+| `src/stats.rs` | FPS、进程 CPU/内存、PDH GPU 占用 |
+| `src/tray.rs` | 运行时生成托盘雪花图标 |
+
+> **重要**：`Surface::new` 里 DirectComposition/Direct2D 的初始化顺序不能随意调整。
+> 如果在合成目标接好之前创建 D2D 设备/目标，`Present` 会返回成功但画面永远不显示。
+
+## 已知限制 / 待办
+
+- 性能：60fps 下 CPU 占用约 20–45%（单核），主要来自彩灯与大量小图元绘制，待统一优化
+- 尚未移植：原版的八音盒/音乐、控制面板、屏保、开机自启、安装包
+- 桌面伙伴目前 4 位（原版 6 位），暂无雪球炮/爬窗等 AI
+- 铲雪车目前 1 种外观（原版 4 种）
+- 整屏（含任务栏）覆盖与多屏需要在 `--full` 下进一步验证
+
+## 许可与致谢
+
+- 原项目 **SnowTale**：MIT License，Copyright (c) 2026 Shi Yike & SnowTale Contributors。
+  完整许可见 [LICENSE-SnowTale.md](LICENSE-SnowTale.md)。
+- 本 Windows 移植基于原项目源码，遵循同一 MIT 许可，并保留上述版权与许可声明。
+- 原项目内置的 5 首 Kevin MacLeod（<https://incompetech.com/>）CC BY 4.0 音乐
+  **尚未移植进本版本**；如果后续加入音频，必须保留作者署名与 CC BY 4.0 链接。

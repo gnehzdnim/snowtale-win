@@ -1,0 +1,492 @@
+//! Direct3D 11 + Direct2D + DirectComposition rendering for one monitor.
+
+use std::mem::ManuallyDrop;
+use std::time::Instant;
+
+use windows::core::{w, Interface, Result, IUnknown};
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
+};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
+};
+use windows::Win32::Graphics::Direct2D::{
+    ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1RenderTarget,
+    ID2D1SolidColorBrush, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+    D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
+    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_INTERPOLATION_MODE_LINEAR,
+};
+use windows::Win32::Graphics::Direct3D::{
+    D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
+    D3D_FEATURE_LEVEL_11_0,
+};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11CreateDevice, ID3D11Device, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
+};
+use windows::Win32::Graphics::DirectComposition::{
+    DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat,
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+    DWRITE_TEXT_ALIGNMENT_LEADING,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::{
+    IDXGIAdapter, IDXGIDevice, IDXGIFactory2, IDXGIOutput, IDXGISurface, IDXGISwapChain1,
+    DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT,
+};
+
+use crate::snow::SnowField;
+use crate::windows::{Clump, Pile, WindowTracker, COL_W};
+use windows_numerics::Vector2;
+
+/// Device-level resources shared by all monitors.
+pub struct Gfx {
+    d3d: ID3D11Device,
+    dxgi_device: IDXGIDevice,
+    dxgi_factory: IDXGIFactory2,
+}
+
+impl Gfx {
+    pub fn new() -> Result<Self> {
+        unsafe {
+            let mut d3d = None;
+            D3D11CreateDevice(
+                None::<&IDXGIAdapter>,
+                D3D_DRIVER_TYPE_HARDWARE,
+                Default::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&[
+                    D3D_FEATURE_LEVEL_11_0,
+                    D3D_FEATURE_LEVEL_10_1,
+                    D3D_FEATURE_LEVEL_10_0,
+                ]),
+                D3D11_SDK_VERSION,
+                Some(&mut d3d),
+                None,
+                None,
+            )?;
+            let d3d: ID3D11Device = d3d.expect("D3D11 device");
+
+            let dxgi_device: IDXGIDevice = d3d.cast()?;
+            let adapter: IDXGIAdapter = dxgi_device.GetAdapter()?;
+            let dxgi_factory: IDXGIFactory2 = adapter.GetParent()?;
+
+            Ok(Self {
+                d3d,
+                dxgi_device,
+                dxgi_factory,
+            })
+        }
+    }
+}
+
+pub struct Surface {
+    pub hwnd: HWND,
+    pub rect: RECT,
+    pub width: f32,
+    pub height: f32,
+    pub visible: bool,
+    pub snow: SnowField,
+    swapchain: IDXGISwapChain1,
+    ctx: ID2D1DeviceContext,
+    _target: ID2D1Bitmap1,
+    sprite: ID2D1Bitmap1,
+    text_format: IDWriteTextFormat,
+    text_brush: ID2D1SolidColorBrush,
+    shadow_brush: ID2D1SolidColorBrush,
+    snow_brush: ID2D1SolidColorBrush,
+    pub tracker: WindowTracker,
+    clumps: Vec<Clump>,
+    _dcomp: IDCompositionDevice,
+    _dcomp_target: IDCompositionTarget,
+    _visual: IDCompositionVisual,
+    _d2d_factory: ID2D1Factory1,
+}
+
+impl Surface {
+    pub fn new(
+        gfx: &Gfx,
+        hwnd: HWND,
+        rect: RECT,
+        flake_count: usize,
+        seed: u64,
+    ) -> Result<Self> {
+        let width = (rect.right - rect.left).max(1);
+        let height = (rect.bottom - rect.top).max(1);
+        unsafe {
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: width as u32,
+                Height: height as u32,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                Stereo: Default::default(),
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                Flags: 0,
+            };
+            let swapchain =
+                gfx.dxgi_factory
+                    .CreateSwapChainForComposition(&gfx.d3d, &desc, None::<&IDXGIOutput>)?;
+
+            // --- DirectComposition (after the swap chain, probe order) ---
+            let dcomp: IDCompositionDevice = DCompositionCreateDevice(&gfx.dxgi_device)?;
+            let dcomp_target = dcomp.CreateTargetForHwnd(hwnd, true)?;
+            let visual: IDCompositionVisual = dcomp.CreateVisual()?;
+            let content: IUnknown = swapchain.cast()?;
+            visual.SetContent(&content)?;
+            dcomp_target.SetRoot(&visual)?;
+            dcomp.Commit()?;
+
+            // --- Direct2D device/context (after DComp commit, probe order) ---
+            let d2d_factory: ID2D1Factory1 = windows::Win32::Graphics::Direct2D::D2D1CreateFactory(
+                D2D1_FACTORY_TYPE_SINGLE_THREADED,
+                None,
+            )?;
+            let d2d_device: ID2D1Device = d2d_factory.CreateDevice(&gfx.dxgi_device)?;
+            let ctx = d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+            ctx.SetDpi(96.0, 96.0);
+
+            let backbuffer: IDXGISurface = swapchain.GetBuffer(0)?;
+            let target_props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                colorContext: ManuallyDrop::new(None),
+            };
+            let target = ctx.CreateBitmapFromDxgiSurface(&backbuffer, Some(&target_props))?;
+            ctx.SetTarget(&target);
+
+            // --- Remaining D2D/DWrite resources (after the target is bound) ---
+            let sprite = make_sprite(&ctx)?;
+
+            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let text_format = dwrite.CreateTextFormat(
+                w!("Segoe UI"),
+                None::<&IDWriteFontCollection>,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                14.0,
+                w!("en-us"),
+            )?;
+            text_format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+            text_format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
+
+            let white = D2D1_COLOR_F {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 0.92,
+            };
+            let black = D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.55,
+            };
+            let text_brush = ctx.CreateSolidColorBrush(&white, None)?;
+            let shadow_brush = ctx.CreateSolidColorBrush(&black, None)?;
+
+            let snow_white = D2D1_COLOR_F {
+                r: 0.97,
+                g: 0.98,
+                b: 1.0,
+                a: 0.96,
+            };
+            let snow_brush = ctx.CreateSolidColorBrush(&snow_white, None)?;
+            let pile_scale = (height as f32 / 1080.0).clamp(0.8, 2.0);
+            let tracker = WindowTracker::new(14.0 * pile_scale);
+
+            let snow = SnowField::new(width as f32, height as f32, flake_count, seed);
+
+            Ok(Self {
+                hwnd,
+                rect,
+                width: width as f32,
+                height: height as f32,
+                visible: true,
+                snow,
+                swapchain,
+                ctx,
+                _target: target,
+                sprite,
+                text_format,
+                text_brush,
+                shadow_brush,
+                snow_brush,
+                tracker,
+                clumps: Vec::new(),
+                _dcomp: dcomp,
+                _dcomp_target: dcomp_target,
+                _visual: visual,
+                _d2d_factory: d2d_factory,
+            })
+        }
+    }
+
+    pub fn flake_count(&self) -> usize {
+        self.snow.len()
+    }
+
+    /// Returns the raw Present HRESULT so the caller can log anomalies
+    /// (e.g. DXGI_STATUS_OCCLUDED = 0x087A0001).
+    pub fn draw(
+        &mut self,
+        dt: f32,
+        stats_text: &str,
+        draw_content: bool,
+        red_debug: bool,
+    ) -> Result<i32> {
+        unsafe {
+            // Track windows (throttled internally) and integrate snow.
+            let mut new_clumps = self.tracker.poll(
+                (self.rect.left, self.rect.top),
+                (self.width as i32, self.height as i32),
+                Instant::now(),
+            );
+            self.clumps.append(&mut new_clumps);
+
+            let mut landings = Vec::new();
+            self.snow
+                .update(dt, Some(&self.tracker), &mut landings);
+            for l in &landings {
+                self.tracker.land(l.window, l.x, l.amount);
+            }
+            update_clumps(
+                &mut self.clumps,
+                dt,
+                &self.tracker,
+                self.width,
+                self.height,
+            );
+
+            self.ctx.BeginDraw();
+            let clear = if red_debug {
+                D2D1_COLOR_F {
+                    r: 0.85,
+                    g: 0.05,
+                    b: 0.05,
+                    a: 1.0,
+                }
+            } else {
+                D2D1_COLOR_F {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 0.0,
+                }
+            };
+            self.ctx.Clear(Some(&clear));
+
+            if draw_content {
+                // Snow sitting on window tops, back-to-front so front piles
+                // cover the ones behind them.
+                self.draw_piles()?;
+
+                // Snow shaken off by a dragged window.
+                for c in &self.clumps {
+                    let e = D2D1_ELLIPSE {
+                        point: Vector2 { x: c.x, y: c.y },
+                        radiusX: c.r,
+                        radiusY: c.r,
+                    };
+                    ID2D1RenderTarget::FillEllipse(&self.ctx, &e, &self.snow_brush);
+                }
+
+                for f in self.snow.flakes() {
+                    let r = f.radius * 2.2;
+                    let dst = D2D_RECT_F {
+                        left: f.x - r,
+                        top: f.y - r,
+                        right: f.x + r,
+                        bottom: f.y + r,
+                    };
+                    self.ctx.DrawBitmap(
+                        &self.sprite,
+                        Some(&dst),
+                        f.opacity,
+                        D2D1_INTERPOLATION_MODE_LINEAR,
+                        None,
+                        None,
+                    );
+                }
+
+                // PoC stats readout.
+                let text: Vec<u16> = stats_text.encode_utf16().collect();
+                let rect = D2D_RECT_F {
+                    left: 18.0,
+                    top: 14.0,
+                    right: (self.width - 18.0).max(200.0),
+                    bottom: 42.0,
+                };
+                let shadow = D2D_RECT_F {
+                    left: rect.left + 1.0,
+                    top: rect.top + 1.0,
+                    right: rect.right + 1.0,
+                    bottom: rect.bottom + 1.0,
+                };
+                ID2D1RenderTarget::DrawText(
+                    &self.ctx,
+                    &text,
+                    &self.text_format,
+                    &shadow,
+                    &self.shadow_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+                ID2D1RenderTarget::DrawText(
+                    &self.ctx,
+                    &text,
+                    &self.text_format,
+                    &rect,
+                    &self.text_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+
+            self.ctx.EndDraw(None, None)?;
+            let hr = self.swapchain.Present(1, DXGI_PRESENT(0));
+            Ok(hr.0)
+        }
+    }
+
+    fn draw_piles(&self) -> Result<()> {
+        for w in self.tracker.windows.iter().rev() {
+            if let Some(p) = &w.pile {
+                self.draw_pile(p)?;
+            }
+        }
+        self.draw_pile(self.tracker.ground())?;
+        Ok(())
+    }
+
+    fn draw_pile(&self, p: &Pile) -> Result<()> {
+        unsafe {
+            if p.heights.iter().all(|h| *h < 0.4) {
+                return Ok(());
+            }
+            let geom = self._d2d_factory.CreatePathGeometry()?;
+            {
+                let sink = geom.Open()?;
+                let mut pts: Vec<Vector2> = Vec::with_capacity(p.heights.len());
+                for (i, h) in p.heights.iter().enumerate() {
+                    let vis = p.visible.get(i).copied().unwrap_or(true);
+                    let h = if vis { *h } else { 0.0 };
+                    pts.push(Vector2 {
+                        x: p.min_x + (i as f32 + 1.0) * COL_W,
+                        y: p.top_y - h,
+                    });
+                }
+                sink.BeginFigure(
+                    Vector2 {
+                        x: p.min_x,
+                        y: p.top_y,
+                    },
+                    D2D1_FIGURE_BEGIN_FILLED,
+                );
+                sink.AddLines(&pts);
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                sink.Close()?;
+            }
+            let _ = ID2D1RenderTarget::FillGeometry(&self.ctx, &geom, &self.snow_brush, None);
+            Ok(())
+        }
+    }
+}
+
+fn update_clumps(
+    clumps: &mut Vec<Clump>,
+    dt: f32,
+    tracker: &WindowTracker,
+    width: f32,
+    height: f32,
+) {
+    for c in clumps.iter_mut() {
+        if !c.alive {
+            continue;
+        }
+        c.vy += 900.0 * dt;
+        c.x += c.vx * dt;
+        c.y += c.vy * dt;
+        if c.vy > 0.0 {
+            if let Some((_, top)) = tracker.surface_at(c.x, c.y) {
+                if c.y + c.r >= top {
+                    c.alive = false;
+                    continue;
+                }
+            }
+        }
+        if c.y - c.r > height || c.x < -30.0 || c.x > width + 30.0 {
+            c.alive = false;
+        }
+    }
+    clumps.retain(|c| c.alive);
+}
+
+/// Pre-render a soft white dot (premultiplied BGRA) used for every flake.
+fn make_sprite(ctx: &ID2D1DeviceContext) -> Result<ID2D1Bitmap1> {
+    const S: usize = 64;
+    let mut pixels = vec![0u8; S * S * 4];
+    let c = (S as f32 - 1.0) * 0.5;
+    let max_r = S as f32 * 0.5;
+    for y in 0..S {
+        for x in 0..S {
+            let dx = x as f32 - c;
+            let dy = y as f32 - c;
+            let r = (dx * dx + dy * dy).sqrt() / max_r;
+            if r >= 1.0 {
+                continue;
+            }
+            // Smooth falloff, fully opaque in the core.
+            let t = ((1.0 - r) / 0.55).min(1.0);
+            let a = t * t * (3.0 - 2.0 * t);
+            let v = (a * 255.0) as u8;
+            let i = (y * S + x) * 4;
+            pixels[i] = v; // B
+            pixels[i + 1] = v; // G
+            pixels[i + 2] = v; // R
+            pixels[i + 3] = v; // A (premultiplied white)
+        }
+    }
+
+    let props = D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+        bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+        colorContext: ManuallyDrop::new(None),
+    };
+    unsafe {
+        ctx.CreateBitmap(
+            D2D_SIZE_U {
+                width: S as u32,
+                height: S as u32,
+            },
+            Some(pixels.as_ptr() as *const _),
+            (S * 4) as u32,
+            &props,
+        )
+    }
+}

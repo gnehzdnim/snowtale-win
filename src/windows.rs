@@ -32,6 +32,19 @@ pub struct Landing {
     pub amount: f32,
 }
 
+/// Identifies which snow surface something rests on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Host {
+    Ground,
+    Window(isize),
+}
+
+pub struct PollResult {
+    pub clumps: Vec<Clump>,
+    /// HWNDs whose piles were shaken/dropped this poll (balls on them fall).
+    pub shaken: Vec<isize>,
+}
+
 pub struct Clump {
     pub x: f32,
     pub y: f32,
@@ -83,7 +96,7 @@ impl Pile {
         self.heights[col as usize]
     }
 
-    fn column_of(&self, x: f32) -> Option<usize> {
+    pub(crate) fn column_of(&self, x: f32) -> Option<usize> {
         if x < self.min_x || x >= self.min_x + self.width {
             return None;
         }
@@ -191,9 +204,17 @@ impl WindowTracker {
         &self.ground
     }
 
-    pub fn poll(&mut self, origin: (i32, i32), size: (i32, i32), now: Instant) -> Vec<Clump> {
+    pub fn poll(
+        &mut self,
+        origin: (i32, i32),
+        size: (i32, i32),
+        now: Instant,
+    ) -> PollResult {
         if now.duration_since(self.last_poll) < POLL_INTERVAL {
-            return Vec::new();
+            return PollResult {
+                clumps: Vec::new(),
+                shaken: Vec::new(),
+            };
         }
         let dt = now.duration_since(self.last_poll).as_secs_f32().max(0.001);
         self.last_poll = now;
@@ -219,6 +240,7 @@ impl WindowTracker {
             .collect();
 
         let mut clumps = Vec::new();
+        let mut shaken = Vec::new();
         let mut windows = Vec::with_capacity(ctx.out.len());
         for (z, raw) in ctx.out.into_iter().enumerate() {
             let width = (raw.rect.right - raw.rect.left) as f32;
@@ -238,6 +260,7 @@ impl WindowTracker {
                         );
                         if vx.abs() + vy.abs() > SHAKE_SPEED {
                             p.shake(&mut self.rng, vx, vy, &mut clumps);
+                            shaken.push(raw.hwnd.0 as isize);
                         }
                         pile = Some(p);
                     }
@@ -253,6 +276,7 @@ impl WindowTracker {
             } else if let Some((_, Some(mut p))) = previous {
                 // Window stopped collecting snow (e.g. maximized): shake it off.
                 p.shake(&mut self.rng, 0.0, 60.0, &mut clumps);
+                shaken.push(raw.hwnd.0 as isize);
             }
             windows.push(TrackedWindow {
                 hwnd: raw.hwnd,
@@ -264,15 +288,16 @@ impl WindowTracker {
         }
 
         // Windows that disappeared drop their snow.
-        for (_, (_, pile)) in old.drain() {
+        for (hwnd, (_, pile)) in old.drain() {
             if let Some(mut p) = pile {
                 p.shake(&mut self.rng, 0.0, 40.0, &mut clumps);
+                shaken.push(hwnd);
             }
         }
 
         compute_visibility(&mut windows, self.size);
         self.windows = windows;
-        clumps
+        PollResult { clumps, shaken }
     }
 
     pub fn land(&mut self, idx: usize, x: f32, amount: f32) {
@@ -315,6 +340,88 @@ impl WindowTracker {
         let col = self.ground.column_of(x)?;
         let top = self.ground.top_y - self.ground.heights[col];
         (top >= y - 1.0).then_some(top)
+    }
+
+    pub fn host_for_index(&self, idx: usize) -> Host {
+        if idx == GROUND_INDEX {
+            Host::Ground
+        } else {
+            Host::Window(self.windows[idx].hwnd.0 as isize)
+        }
+    }
+
+    pub fn pile(&self, host: Host) -> Option<&Pile> {
+        match host {
+            Host::Ground => Some(&self.ground),
+            Host::Window(h) => self
+                .windows
+                .iter()
+                .find(|w| w.hwnd.0 as isize == h)
+                .and_then(|w| w.pile.as_ref()),
+        }
+    }
+
+    pub fn pile_mut(&mut self, host: Host) -> Option<&mut Pile> {
+        match host {
+            Host::Ground => Some(&mut self.ground),
+            Host::Window(h) => self
+                .windows
+                .iter_mut()
+                .find(|w| w.hwnd.0 as isize == h)
+                .and_then(|w| w.pile.as_mut()),
+        }
+    }
+
+    /// Surface under the mouse's snow band (front-most first, then ground).
+    /// The window band reaches ~34px below the top edge so the whole title bar
+    /// counts, and stops at a window's body so piles behind it are not picked.
+    pub fn hover_surface(&self, x: f32, y: f32) -> Option<(usize, f32)> {
+        for (i, w) in self.windows.iter().enumerate() {
+            if let Some(p) = &w.pile {
+                if let Some(col) = p.column_of(x) {
+                    if p.visible.get(col).copied().unwrap_or(true) {
+                        let top = p.top_y - p.heights[col];
+                        if y >= top - 24.0 && y <= p.top_y + 34.0 {
+                            return Some((i, top));
+                        }
+                    }
+                }
+            }
+            let inside = x >= w.rect.left as f32
+                && x < w.rect.right as f32
+                && y >= w.rect.top as f32
+                && y < w.rect.bottom as f32;
+            if inside {
+                return None;
+            }
+        }
+        let col = self.ground.column_of(x)?;
+        let top = self.ground.top_y - self.ground.heights[col];
+        (y >= top - 24.0 && y <= self.ground.top_y + 8.0).then_some((GROUND_INDEX, top))
+    }
+
+    /// Remove snow along a ball's path; returns the total height collected.
+    pub fn consume(&mut self, host: Host, x0: f32, x1: f32, frac: f32) -> f32 {
+        let Some(p) = self.pile_mut(host) else {
+            return 0.0;
+        };
+        let start = x0.max(p.min_x);
+        let end = x1.min(p.min_x + p.width);
+        if end <= start {
+            return 0.0;
+        }
+        let c0 = ((start - p.min_x) / COL_W) as usize;
+        let c1 = (((end - p.min_x) / COL_W) as usize).min(p.heights.len().saturating_sub(1));
+        let mut collected = 0.0;
+        for c in c0..=c1 {
+            if !p.visible.get(c).copied().unwrap_or(true) {
+                continue;
+            }
+            let take = p.heights[c] * frac;
+            p.heights[c] -= take;
+            collected += take;
+        }
+        collected
     }
 
     pub fn snow_mass(&self) -> f32 {

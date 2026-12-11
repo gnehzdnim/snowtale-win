@@ -176,7 +176,7 @@ impl SnowField {
                         landings.push(Landing {
                             window,
                             x: f.x,
-                            amount: 0.06 + f.radius * 0.02,
+                            amount: 0.18 + f.radius * 0.06,
                         });
                         *f = Self::make_flake(
                             &mut self.rng,

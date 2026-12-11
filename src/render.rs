@@ -43,9 +43,12 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 
+use crate::balls::{Ball, Balls, Consume};
 use crate::snow::SnowField;
 use crate::windows::{Clump, Pile, WindowTracker, COL_W};
 use windows_numerics::Vector2;
+use windows::Win32::Foundation::POINT;
+use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
 /// Device-level resources shared by all monitors.
 pub struct Gfx {
@@ -103,7 +106,13 @@ pub struct Surface {
     text_brush: ID2D1SolidColorBrush,
     shadow_brush: ID2D1SolidColorBrush,
     snow_brush: ID2D1SolidColorBrush,
+    ink_brush: ID2D1SolidColorBrush,
+    carrot_brush: ID2D1SolidColorBrush,
+    red_brush: ID2D1SolidColorBrush,
+    hat_brush: ID2D1SolidColorBrush,
+    ball_sprite: ID2D1Bitmap1,
     pub tracker: WindowTracker,
+    balls: Balls,
     clumps: Vec<Clump>,
     _dcomp: IDCompositionDevice,
     _dcomp_target: IDCompositionTarget,
@@ -213,7 +222,38 @@ impl Surface {
             };
             let snow_brush = ctx.CreateSolidColorBrush(&snow_white, None)?;
             let pile_scale = (height as f32 / 1080.0).clamp(0.8, 2.0);
-            let tracker = WindowTracker::new(14.0 * pile_scale);
+            let tracker = WindowTracker::new(20.0 * pile_scale);
+
+            let ball_sprite = make_ball_sprite(&ctx)?;
+            let ink = D2D1_COLOR_F {
+                r: 0.06,
+                g: 0.07,
+                b: 0.09,
+                a: 1.0,
+            };
+            let carrot = D2D1_COLOR_F {
+                r: 0.96,
+                g: 0.52,
+                b: 0.13,
+                a: 1.0,
+            };
+            let red = D2D1_COLOR_F {
+                r: 0.82,
+                g: 0.16,
+                b: 0.18,
+                a: 1.0,
+            };
+            let hat = D2D1_COLOR_F {
+                r: 0.14,
+                g: 0.14,
+                b: 0.16,
+                a: 1.0,
+            };
+            let ink_brush = ctx.CreateSolidColorBrush(&ink, None)?;
+            let carrot_brush = ctx.CreateSolidColorBrush(&carrot, None)?;
+            let red_brush = ctx.CreateSolidColorBrush(&red, None)?;
+            let hat_brush = ctx.CreateSolidColorBrush(&hat, None)?;
+            let balls = Balls::new(pile_scale);
 
             let snow = SnowField::new(width as f32, height as f32, flake_count, seed);
 
@@ -232,7 +272,13 @@ impl Surface {
                 text_brush,
                 shadow_brush,
                 snow_brush,
+                ink_brush,
+                carrot_brush,
+                red_brush,
+                hat_brush,
+                ball_sprite,
                 tracker,
+                balls,
                 clumps: Vec::new(),
                 _dcomp: dcomp,
                 _dcomp_target: dcomp_target,
@@ -246,6 +292,14 @@ impl Surface {
         self.snow.len()
     }
 
+    pub fn ball_count(&self) -> usize {
+        self.balls.list.len()
+    }
+
+    pub fn snow_mass(&self) -> f32 {
+        self.tracker.snow_mass()
+    }
+
     /// Returns the raw Present HRESULT so the caller can log anomalies
     /// (e.g. DXGI_STATUS_OCCLUDED = 0x087A0001).
     pub fn draw(
@@ -257,12 +311,35 @@ impl Surface {
     ) -> Result<i32> {
         unsafe {
             // Track windows (throttled internally) and integrate snow.
-            let mut new_clumps = self.tracker.poll(
+            let poll = self.tracker.poll(
                 (self.rect.left, self.rect.top),
                 (self.width as i32, self.height as i32),
                 Instant::now(),
             );
-            self.clumps.append(&mut new_clumps);
+            self.clumps.extend(poll.clumps);
+
+            // Snowballs follow the cursor over the snow bands.
+            let mut cursor = POINT::default();
+            let _ = GetCursorPos(&mut cursor);
+            let cursor_local = (
+                (cursor.x - self.rect.left) as f32,
+                (cursor.y - self.rect.top) as f32,
+            );
+            let mut consume: Vec<Consume> = Vec::new();
+            self.balls.update(
+                cursor_local,
+                &self.tracker,
+                dt,
+                self.height,
+                &mut consume,
+                &poll.shaken,
+            );
+            for c in &consume {
+                let collected = self.tracker.consume(c.host, c.x0, c.x1, c.frac);
+                if collected > 0.0 {
+                    self.balls.grow(c.ball, collected);
+                }
+            }
 
             let mut landings = Vec::new();
             self.snow
@@ -300,6 +377,7 @@ impl Surface {
                 // Snow sitting on window tops, back-to-front so front piles
                 // cover the ones behind them.
                 self.draw_piles()?;
+                self.draw_balls()?;
 
                 // Snow shaken off by a dragged window.
                 for c in &self.clumps {
@@ -411,6 +489,113 @@ impl Surface {
             Ok(())
         }
     }
+
+    fn draw_balls(&self) -> Result<()> {
+        unsafe {
+            for b in &self.balls.list {
+                let dst = D2D_RECT_F {
+                    left: b.x - b.r,
+                    top: b.y - b.r,
+                    right: b.x + b.r,
+                    bottom: b.y + b.r,
+                };
+                self.ctx.DrawBitmap(
+                    &self.ball_sprite,
+                    Some(&dst),
+                    1.0,
+                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    None,
+                    None,
+                );
+            }
+            for b in &self.balls.list {
+                match b.decor {
+                    1 => self.draw_snowman_head(b)?,
+                    2 => self.draw_snowman_body(b),
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn fill_circle(&self, x: f32, y: f32, r: f32, brush: &ID2D1SolidColorBrush) {
+        unsafe {
+            let e = D2D1_ELLIPSE {
+                point: Vector2 { x, y },
+                radiusX: r,
+                radiusY: r,
+            };
+            let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &e, brush);
+        }
+    }
+
+    fn draw_snowman_head(&self, b: &Ball) -> Result<()> {
+        unsafe {
+            let r = b.r;
+            let eye = (r * 0.10).max(1.2);
+            self.fill_circle(b.x - r * 0.30, b.y - r * 0.18, eye, &self.ink_brush);
+            self.fill_circle(b.x + r * 0.30, b.y - r * 0.18, eye, &self.ink_brush);
+
+            let geom = self._d2d_factory.CreatePathGeometry()?;
+            {
+                let sink = geom.Open()?;
+                sink.BeginFigure(
+                    Vector2 {
+                        x: b.x + r * 0.02,
+                        y: b.y - r * 0.02,
+                    },
+                    D2D1_FIGURE_BEGIN_FILLED,
+                );
+                sink.AddLines(&[
+                    Vector2 {
+                        x: b.x + r * 0.72,
+                        y: b.y + r * 0.04,
+                    },
+                    Vector2 {
+                        x: b.x + r * 0.02,
+                        y: b.y + r * 0.14,
+                    },
+                ]);
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                sink.Close()?;
+            }
+            let _ = ID2D1RenderTarget::FillGeometry(&self.ctx, &geom, &self.carrot_brush, None);
+
+            let hat = D2D_RECT_F {
+                left: b.x - r * 0.55,
+                top: b.y - r - r * 0.75,
+                right: b.x + r * 0.55,
+                bottom: b.y - r + r * 0.08,
+            };
+            let _ = ID2D1RenderTarget::FillRectangle(&self.ctx, &hat, &self.hat_brush);
+            let brim = D2D_RECT_F {
+                left: b.x - r * 0.85,
+                top: b.y - r + r * 0.02,
+                right: b.x + r * 0.85,
+                bottom: b.y - r + r * 0.20,
+            };
+            let _ = ID2D1RenderTarget::FillRectangle(&self.ctx, &brim, &self.hat_brush);
+
+            let scarf = D2D_RECT_F {
+                left: b.x - r * 0.8,
+                top: b.y + r * 0.72,
+                right: b.x + r * 0.8,
+                bottom: b.y + r * 0.96,
+            };
+            let _ = ID2D1RenderTarget::FillRectangle(&self.ctx, &scarf, &self.red_brush);
+        }
+        Ok(())
+    }
+
+    fn draw_snowman_body(&self, b: &Ball) {
+        let r = b.r;
+        let dot = (r * 0.075).max(1.0);
+        for k in 0..3 {
+            let y = b.y - r * 0.15 + k as f32 * r * 0.28;
+            self.fill_circle(b.x, y, dot, &self.ink_brush);
+        }
+    }
 }
 
 fn update_clumps(
@@ -465,6 +650,56 @@ fn make_sprite(ctx: &ID2D1DeviceContext) -> Result<ID2D1Bitmap1> {
             pixels[i + 1] = v; // G
             pixels[i + 2] = v; // R
             pixels[i + 3] = v; // A (premultiplied white)
+        }
+    }
+
+    let props = D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+        bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+        colorContext: ManuallyDrop::new(None),
+    };
+    unsafe {
+        ctx.CreateBitmap(
+            D2D_SIZE_U {
+                width: S as u32,
+                height: S as u32,
+            },
+            Some(pixels.as_ptr() as *const _),
+            (S * 4) as u32,
+            &props,
+        )
+    }
+}
+
+/// Shaded snowball sprite (premultiplied BGRA), light from the top-left.
+fn make_ball_sprite(ctx: &ID2D1DeviceContext) -> Result<ID2D1Bitmap1> {
+    const S: usize = 64;
+    let mut pixels = vec![0u8; S * S * 4];
+    let c = (S as f32 - 1.0) * 0.5;
+    let radius = S as f32 * 0.5 - 1.0;
+    for y in 0..S {
+        for x in 0..S {
+            let dx = x as f32 - c;
+            let dy = y as f32 - c;
+            let d = (dx * dx + dy * dy).sqrt();
+            if d > radius {
+                continue;
+            }
+            let edge = ((radius - d) / 1.6).clamp(0.0, 1.0);
+            let t = ((dx + dy) / (2.0 * radius)).clamp(-1.0, 1.0);
+            let brightness = 0.98 - 0.16 * (t * 0.5 + 0.5);
+            let a = (edge * 255.0) as u8;
+            let v = (brightness * edge * 255.0) as u8;
+            let i = (y * S + x) * 4;
+            pixels[i] = v;
+            pixels[i + 1] = v;
+            pixels[i + 2] = v;
+            pixels[i + 3] = a;
         }
     }
 

@@ -316,17 +316,21 @@ impl App {
 
         if let Some(s) = self.stats.maybe_sample() {
             let flakes: usize = self.surfaces.iter().map(|s| s.flake_count()).sum();
+            let balls: usize = self.surfaces.iter().map(|s| s.ball_count()).sum();
+            let snow: f32 = self.surfaces.iter().map(|s| s.snow_mass()).sum();
             self.stats_text = format!(
                 "SnowTale PoC   FPS {:.0}   snow {}   CPU {:.1}%   GPU {:.1}%   MEM {:.0} MB",
                 s.fps, flakes, s.cpu, s.gpu, s.mem_mb
             );
             self.log.line(&format!(
-                "fps={:.1} cpu={:.1}% mem={:.1}MB gpu3d={:.1}% flakes={} visible={} idle={}s",
+                "fps={:.1} cpu={:.1}% mem={:.1}MB gpu3d={:.1}% flakes={} balls={} pile={:.0} visible={} idle={}s",
                 s.fps,
                 s.cpu,
                 s.mem_mb,
                 s.gpu,
                 flakes,
+                balls,
+                snow,
                 self.visible,
                 idle_seconds()
             ));

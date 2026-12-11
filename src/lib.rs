@@ -1,6 +1,7 @@
 //! Shared library target so diagnostic binaries can exercise the same
 //! rendering / windowing modules as the main application.
 
+pub mod balls;
 pub mod log;
 pub mod render;
 pub mod snow;

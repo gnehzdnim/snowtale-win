@@ -12,8 +12,9 @@ use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-    IsIconic, IsWindowVisible, IsZoomed, GWL_EXSTYLE, WS_EX_TOOLWINDOW,
+    EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, GWL_EXSTYLE,
+    WS_EX_TOOLWINDOW,
 };
 
 use crate::snow::Rng;
@@ -210,7 +211,31 @@ impl WindowTracker {
         size: (i32, i32),
         now: Instant,
     ) -> PollResult {
-        if now.duration_since(self.last_poll) < POLL_INTERVAL {
+        // While the user drags something, follow the foreground window every
+        // frame (one DWM query); everything else polls at ~20 Hz.
+        let dragging = unsafe {
+            windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(
+                windows::Win32::UI::Input::KeyboardAndMouse::VK_LBUTTON.0 as i32,
+            )
+        } < 0;
+        if dragging {
+            let dt = now.duration_since(self.last_poll).as_secs_f32().max(0.001);
+            let fg = unsafe { GetForegroundWindow() };
+            if !fg.0.is_null() {
+                let mut clumps = Vec::new();
+                let mut shaken = Vec::new();
+                if self.update_one(fg, dt, &mut clumps, &mut shaken) {
+                    self.last_poll = now;
+                    return PollResult { clumps, shaken };
+                }
+            }
+            if now.duration_since(self.last_poll) < Duration::from_millis(100) {
+                return PollResult {
+                    clumps: Vec::new(),
+                    shaken: Vec::new(),
+                };
+            }
+        } else if now.duration_since(self.last_poll) < POLL_INTERVAL {
             return PollResult {
                 clumps: Vec::new(),
                 shaken: Vec::new(),
@@ -298,6 +323,40 @@ impl WindowTracker {
         compute_visibility(&mut windows, self.size);
         self.windows = windows;
         PollResult { clumps, shaken }
+    }
+
+    /// Cheap per-frame refresh of a single (dragged) window.
+    fn update_one(
+        &mut self,
+        hwnd: HWND,
+        dt: f32,
+        clumps: &mut Vec<Clump>,
+        shaken: &mut Vec<isize>,
+    ) -> bool {
+        let Some(i) = self.windows.iter().position(|w| w.hwnd == hwnd) else {
+            return false;
+        };
+        let Some(mut rect) = window_frame(hwnd) else {
+            return false;
+        };
+        rect.left -= self.origin.0;
+        rect.top -= self.origin.1;
+        rect.right -= self.origin.0;
+        rect.bottom -= self.origin.1;
+
+        let old = self.windows[i].rect;
+        self.windows[i].rect = rect;
+        let width = (rect.right - rect.left) as f32;
+        if let Some(p) = &mut self.windows[i].pile {
+            let vx = (rect.left - old.left) as f32 / dt;
+            let vy = (rect.top - old.top) as f32 / dt;
+            p.resize(rect.left as f32, rect.top as f32, width);
+            if vx.abs() + vy.abs() > SHAKE_SPEED {
+                p.shake(&mut self.rng, vx, vy, clumps);
+                shaken.push(hwnd.0 as isize);
+            }
+        }
+        true
     }
 
     pub fn land(&mut self, idx: usize, x: f32, amount: f32) {
@@ -468,6 +527,26 @@ fn compute_visibility(windows: &mut [TrackedWindow], size: (i32, i32)) {
     }
 }
 
+/// Real visible frame without the drop shadow (falls back to the outer rect).
+fn window_frame(hwnd: HWND) -> Option<RECT> {
+    let mut rect = RECT::default();
+    let ok = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut rect as *mut RECT as *mut _,
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .is_ok()
+    };
+    if ok {
+        return Some(rect);
+    }
+    let mut fallback = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut fallback).ok()? };
+    Some(fallback)
+}
+
 struct RawWin {
     hwnd: HWND,
     rect: RECT,
@@ -507,17 +586,9 @@ unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         return BOOL(1);
     }
 
-    let mut rect = RECT::default();
-    let real = DwmGetWindowAttribute(
-        hwnd,
-        DWMWA_EXTENDED_FRAME_BOUNDS,
-        &mut rect as *mut RECT as *mut _,
-        std::mem::size_of::<RECT>() as u32,
-    )
-    .is_ok();
-    if !real {
-        let _ = GetWindowRect(hwnd, &mut rect);
-    }
+    let Some(rect) = window_frame(hwnd) else {
+        return BOOL(1);
+    };
     let w = rect.right - rect.left;
     let h = rect.bottom - rect.top;
     if w < 60 || h < 40 {

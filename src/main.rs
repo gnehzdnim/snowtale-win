@@ -12,6 +12,9 @@ use snowtale_win::render::{Gfx, Surface};
 use snowtale_win::{log, stats, tray};
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Mutex;
+use std::thread::JoinHandle;
 use std::time::Instant;
 
 use windows::core::{w, BOOL, PCWSTR};
@@ -23,8 +26,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::{
-    CreateMutexW, CreateWaitableTimerExW, SetWaitableTimer, WaitForSingleObject,
-    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS,
+    CreateMutexW, CreateWaitableTimerExW, GetCurrentThreadId, SetWaitableTimer,
+    WaitForSingleObject, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS,
 };
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -39,16 +42,26 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MONITORINFOF_PRIMARY, MSG, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNA, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
     WNDCLASSW, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_NCHITTEST, WM_NULL, WM_QUIT, WM_RBUTTONUP, WS_EX_LAYERED,
+    WM_NCHITTEST, WM_NULL, WM_QUIT, WM_RBUTTONUP, WS_EX_LAYERED,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
-    CallNextHookEx, HHOOK, MSLLHOOKSTRUCT, SetWindowsHookExW, UnhookWindowsHookEx,
-    WH_MOUSE_LL,
+    CallNextHookEx, GetMessageW, MSLLHOOKSTRUCT, PostThreadMessageW, SetWindowsHookExW,
+    UnhookWindowsHookEx, WH_MOUSE_LL,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
 };
 
 const CLASS_NAME: PCWSTR = w!("SnowTaleOverlay");
+
+// Shared with the dedicated low-level mouse hook thread. The hook thread must
+// answer immediately, so the render thread publishes a tiny ball snapshot and
+// the hook only reads flags/positions.
+static HOOK_BALLS: Mutex<Vec<(f32, f32, f32)>> = Mutex::new(Vec::new());
+static HOOK_POS: Mutex<(i32, i32)> = Mutex::new((0, 0));
+static HOOK_GRAB: AtomicBool = AtomicBool::new(false);
+static HOOK_RELEASE: AtomicBool = AtomicBool::new(false);
+static HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
+static HOOK_TID: AtomicU32 = AtomicU32::new(0);
 
 struct Args {
     total_flakes: usize,
@@ -123,7 +136,7 @@ struct App {
     present_anomalies: u32,
     clear_only: bool,
     red_debug: bool,
-    mouse_hook: Option<HHOOK>,
+    hook_thread: Option<JoinHandle<()>>,
 }
 
 thread_local! {
@@ -284,20 +297,9 @@ impl App {
                 TIMER_ALL_ACCESS.0,
             )?;
 
-            // Global low-level mouse hook: only used to grab/thrown snowballs
-            // and to swallow the click that starts a grab.
-            let mouse_hook = match SetWindowsHookExW(
-                WH_MOUSE_LL,
-                Some(ll_mouse_hook),
-                Some(hinstance),
-                0,
-            ) {
-                Ok(h) => Some(h),
-                Err(e) => {
-                    log.line(&format!("SetWindowsHookExW failed: {e:?}"));
-                    None
-                }
-            };
+            // Low-level mouse hook on its own thread, so it never delays input
+            // behind the render loop.
+            let hook_thread = Some(spawn_mouse_hook());
 
             let total_flakes: usize = surfaces.iter().map(|s| s.flake_count()).sum();
             log.line(&format!(
@@ -322,7 +324,7 @@ impl App {
                 present_anomalies: 0,
                 clear_only: args.clear_only,
                 red_debug: args.red_debug,
-                mouse_hook,
+                hook_thread,
             })
         }
     }
@@ -364,6 +366,8 @@ impl App {
             }
         }
 
+        self.process_hook();
+
         if self.visible {
             for surface in &mut self.surfaces {
                 match surface.draw(
@@ -389,6 +393,8 @@ impl App {
                 }
             }
         }
+
+        self.update_hook_snapshot();
 
         let frame_time = 1.0 / self.effective_fps.max(1.0);
         self.wait_until(now + std::time::Duration::from_secs_f32(frame_time));
@@ -465,14 +471,14 @@ impl App {
             .line(&format!("overlay visible = {}", self.visible));
     }
 
-    fn mouse_down(&mut self, pt: POINT) -> bool {
+    fn mouse_down(&mut self, pt: (i32, i32)) -> bool {
         if !self.visible {
             return false;
         }
         for s in &mut self.surfaces {
             let local = (
-                (pt.x - s.rect.left) as f32,
-                (pt.y - s.rect.top) as f32,
+                (pt.0 - s.rect.left) as f32,
+                (pt.1 - s.rect.top) as f32,
             );
             if local.0 >= -4.0
                 && local.1 >= -4.0
@@ -486,27 +492,27 @@ impl App {
         false
     }
 
-    fn mouse_move(&mut self, pt: POINT) {
+    fn mouse_move(&mut self, pt: (i32, i32)) {
         if !self.visible {
             return;
         }
         for s in &mut self.surfaces {
             if s.is_dragging() {
                 let local = (
-                    (pt.x - s.rect.left) as f32,
-                    (pt.y - s.rect.top) as f32,
+                    (pt.0 - s.rect.left) as f32,
+                    (pt.1 - s.rect.top) as f32,
                 );
                 s.drag_ball(local);
             }
         }
     }
 
-    fn mouse_up(&mut self, pt: POINT) -> bool {
+    fn mouse_up(&mut self, pt: (i32, i32)) -> bool {
         for s in &mut self.surfaces {
             if s.is_dragging() {
                 let local = (
-                    (pt.x - s.rect.left) as f32,
-                    (pt.y - s.rect.top) as f32,
+                    (pt.0 - s.rect.left) as f32,
+                    (pt.1 - s.rect.top) as f32,
                 );
                 return s.release_ball(local);
             }
@@ -514,10 +520,63 @@ impl App {
         false
     }
 
+    /// Consume hook-thread requests once per frame.
+    fn process_hook(&mut self) {
+        if !self.visible {
+            HOOK_GRAB.store(false, Ordering::SeqCst);
+            HOOK_RELEASE.store(false, Ordering::SeqCst);
+            HOOK_ACTIVE.store(false, Ordering::SeqCst);
+            return;
+        }
+        if HOOK_GRAB.swap(false, Ordering::SeqCst) {
+            let pos = HOOK_POS.lock().map(|p| *p).unwrap_or((0, 0));
+            if self.mouse_down(pos) {
+                HOOK_ACTIVE.store(true, Ordering::SeqCst);
+            }
+        }
+        if HOOK_ACTIVE.load(Ordering::SeqCst) {
+            let mut p = POINT::default();
+            let _ = unsafe { GetCursorPos(&mut p) };
+            self.mouse_move((p.x, p.y));
+            if HOOK_RELEASE.swap(false, Ordering::SeqCst) {
+                let pos = HOOK_POS.lock().map(|p| *p).unwrap_or((p.x, p.y));
+                self.mouse_up(pos);
+                HOOK_ACTIVE.store(false, Ordering::SeqCst);
+            }
+        } else {
+            HOOK_RELEASE.store(false, Ordering::SeqCst);
+        }
+    }
+
+    fn update_hook_snapshot(&self) {
+        let mut balls = Vec::new();
+        if self.visible {
+            for s in &self.surfaces {
+                for (x, y, r) in s.ball_snapshot() {
+                    balls.push((x + s.rect.left as f32, y + s.rect.top as f32, r));
+                }
+            }
+        }
+        if let Ok(mut guard) = HOOK_BALLS.lock() {
+            *guard = balls;
+        }
+    }
+
     fn shutdown(&mut self) {
         self.log.line("shutting down");
-        if let Some(hook) = self.mouse_hook.take() {
-            let _ = unsafe { UnhookWindowsHookEx(hook) };
+        if let Some(thread) = self.hook_thread.take() {
+            let mut tid = HOOK_TID.load(Ordering::SeqCst);
+            for _ in 0..100 {
+                if tid != 0 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                tid = HOOK_TID.load(Ordering::SeqCst);
+            }
+            if tid != 0 {
+                let _ = unsafe { PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)) };
+            }
+            let _ = thread.join();
         }
         self.tray.remove();
         for s in &self.surfaces {
@@ -558,21 +617,38 @@ const HTTRANSPARENT_VALUE: isize = -1;
 
 /// Global low-level mouse hook. Only clicks that land on a snowball are
 /// swallowed; everything else is passed straight through to the desktop.
-unsafe extern "system" fn ll_mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+unsafe extern "system" fn hook_cb(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
         let msg = wparam.0 as u32;
         let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
         match msg {
             WM_LBUTTONDOWN => {
-                if with_app(|app| app.mouse_down(info.pt)).unwrap_or(false) {
+                let over_ball = HOOK_BALLS
+                    .lock()
+                    .map(|balls| {
+                        let x = info.pt.x as f32;
+                        let y = info.pt.y as f32;
+                        balls.iter().any(|(bx, by, r)| {
+                            let dx = x - bx;
+                            let dy = y - by;
+                            dx * dx + dy * dy <= (r + 2.0) * (r + 2.0)
+                        })
+                    })
+                    .unwrap_or(false);
+                if over_ball {
+                    if let Ok(mut p) = HOOK_POS.lock() {
+                        *p = (info.pt.x, info.pt.y);
+                    }
+                    HOOK_GRAB.store(true, Ordering::SeqCst);
                     return LRESULT(1);
                 }
             }
-            WM_MOUSEMOVE => {
-                with_app(|app| app.mouse_move(info.pt));
-            }
             WM_LBUTTONUP => {
-                if with_app(|app| app.mouse_up(info.pt)).unwrap_or(false) {
+                if HOOK_ACTIVE.load(Ordering::SeqCst) || HOOK_GRAB.load(Ordering::SeqCst) {
+                    if let Ok(mut p) = HOOK_POS.lock() {
+                        *p = (info.pt.x, info.pt.y);
+                    }
+                    HOOK_RELEASE.store(true, Ordering::SeqCst);
                     return LRESULT(1);
                 }
             }
@@ -580,6 +656,28 @@ unsafe extern "system" fn ll_mouse_hook(code: i32, wparam: WPARAM, lparam: LPARA
         }
     }
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+/// Install the low-level hook on a dedicated thread with its own message loop,
+/// so input never waits for the render frame.
+fn spawn_mouse_hook() -> JoinHandle<()> {
+    std::thread::spawn(|| unsafe {
+        let Ok(hmodule) = windows::Win32::System::LibraryLoader::GetModuleHandleW(None::<&PCWSTR>)
+        else {
+            return;
+        };
+        let hinstance = hmodule.into();
+        let Ok(hook) = SetWindowsHookExW(WH_MOUSE_LL, Some(hook_cb), Some(hinstance), 0) else {
+            return;
+        };
+        HOOK_TID.store(GetCurrentThreadId(), Ordering::SeqCst);
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        let _ = UnhookWindowsHookEx(hook);
+    })
 }
 
 unsafe fn show_tray_menu(hwnd: HWND) {

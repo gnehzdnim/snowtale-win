@@ -9,7 +9,8 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
+    D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
+    D2D1_FIGURE_END_OPEN,
 };
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1RenderTarget,
@@ -45,7 +46,7 @@ use windows::Win32::Graphics::Dxgi::{
 
 use crate::balls::{Ball, Balls, Consume};
 use crate::snow::SnowField;
-use crate::windows::{Clump, Pile, WindowTracker, COL_W};
+use crate::windows::{Clump, Pile, TrackedWindow, WindowTracker, COL_W};
 use windows_numerics::Vector2;
 use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
@@ -111,6 +112,10 @@ pub struct Surface {
     red_brush: ID2D1SolidColorBrush,
     hat_brush: ID2D1SolidColorBrush,
     ball_sprite: ID2D1Bitmap1,
+    garland_string_brush: ID2D1SolidColorBrush,
+    bulb_brushes: [ID2D1SolidColorBrush; 4],
+    glow_brushes: [ID2D1SolidColorBrush; 4],
+    time: f32,
     pub tracker: WindowTracker,
     balls: Balls,
     clumps: Vec<Clump>,
@@ -255,6 +260,30 @@ impl Surface {
             let hat_brush = ctx.CreateSolidColorBrush(&hat, None)?;
             let balls = Balls::new(pile_scale);
 
+            let string_color = D2D1_COLOR_F {
+                r: 0.09,
+                g: 0.22,
+                b: 0.13,
+                a: 0.9,
+            };
+            let garland_string_brush = ctx.CreateSolidColorBrush(&string_color, None)?;
+            let palette = [
+                (1.0f32, 0.24f32, 0.22f32),
+                (1.0, 0.78, 0.28),
+                (0.24, 0.84, 0.40),
+                (1.0, 0.90, 0.68),
+            ];
+            let mut bulb_brushes: Vec<ID2D1SolidColorBrush> = Vec::with_capacity(4);
+            let mut glow_brushes: Vec<ID2D1SolidColorBrush> = Vec::with_capacity(4);
+            for (r, g, b) in palette {
+                let core = D2D1_COLOR_F { r, g, b, a: 1.0 };
+                let glow = D2D1_COLOR_F { r, g, b, a: 0.22 };
+                bulb_brushes.push(ctx.CreateSolidColorBrush(&core, None)?);
+                glow_brushes.push(ctx.CreateSolidColorBrush(&glow, None)?);
+            }
+            let bulb_brushes: [ID2D1SolidColorBrush; 4] = bulb_brushes.try_into().unwrap();
+            let glow_brushes: [ID2D1SolidColorBrush; 4] = glow_brushes.try_into().unwrap();
+
             let snow = SnowField::new(width as f32, height as f32, flake_count, seed);
 
             Ok(Self {
@@ -277,6 +306,10 @@ impl Surface {
                 red_brush,
                 hat_brush,
                 ball_sprite,
+                garland_string_brush,
+                bulb_brushes,
+                glow_brushes,
+                time: 0.0,
                 tracker,
                 balls,
                 clumps: Vec::new(),
@@ -316,6 +349,16 @@ impl Surface {
         self.balls.is_dragging()
     }
 
+    /// Screen-local ball circles for the hook thread's hit test.
+    pub fn ball_snapshot(&self) -> Vec<(f32, f32, f32)> {
+        self.balls
+            .list
+            .iter()
+            .filter(|b| !b.falling)
+            .map(|b| (b.x, b.y, b.r))
+            .collect()
+    }
+
     /// Returns the raw Present HRESULT so the caller can log anomalies
     /// (e.g. DXGI_STATUS_OCCLUDED = 0x087A0001).
     pub fn draw(
@@ -325,6 +368,7 @@ impl Surface {
         draw_content: bool,
         red_debug: bool,
     ) -> Result<i32> {
+        self.time += dt;
         unsafe {
             // Track windows (throttled internally) and integrate snow.
             let poll = self.tracker.poll(
@@ -394,6 +438,7 @@ impl Surface {
                 // cover the ones behind them.
                 self.draw_piles()?;
                 self.draw_balls()?;
+                self.draw_garlands(cursor_local)?;
 
                 // Snow shaken off by a dragged window.
                 for c in &self.clumps {
@@ -610,6 +655,143 @@ impl Surface {
         for k in 0..3 {
             let y = b.y - r * 0.15 + k as f32 * r * 0.28;
             self.fill_circle(b.x, y, dot, &self.ink_brush);
+        }
+    }
+
+    // --- Stage 2: string lights -------------------------------------------
+
+    fn draw_garlands(&self, cursor: (f32, f32)) -> Result<()> {
+        // One long garland under the top of the work area.
+        self.draw_garland(0.0, self.width, 2.0, 16.0, cursor, &[]);
+
+        // Every ordinary window gets its own string on the top edge.
+        for (i, w) in self.tracker.windows.iter().enumerate() {
+            if !w.collect || w.rect.top < 0 {
+                continue;
+            }
+            let front = &self.tracker.windows[..i];
+            self.draw_garland(
+                w.rect.left as f32,
+                (w.rect.right - w.rect.left) as f32,
+                w.rect.top as f32 + 1.0,
+                11.0,
+                cursor,
+                front,
+            );
+        }
+        Ok(())
+    }
+
+    fn covered(&self, front: &[TrackedWindow], x: f32, y: f32) -> bool {
+        front.iter().any(|w| {
+            x >= w.rect.left as f32
+                && x < w.rect.right as f32
+                && y >= w.rect.top as f32
+                && y < w.rect.bottom as f32
+        })
+    }
+
+    fn draw_garland(
+        &self,
+        min_x: f32,
+        width: f32,
+        base_y: f32,
+        sag: f32,
+        cursor: (f32, f32),
+        front: &[TrackedWindow],
+    ) {
+        if width < 110.0 {
+            return;
+        }
+        let swags = ((width / 130.0).round() as usize).max(1);
+        let sw = width / swags as f32;
+        let t = self.time;
+        let scale = (self.height / 1080.0).clamp(0.8, 2.0);
+        let mut bulb_index = 0usize;
+        unsafe {
+            // One path for the whole string: a new figure starts whenever the
+            // string passes behind a window in front.
+            if let Ok(geom) = self._d2d_factory.CreatePathGeometry() {
+                if let Ok(sink) = geom.Open() {
+                    let mut open = false;
+                    let mut prev: Option<Vector2> = None;
+                    for k in 0..swags {
+                        let x0 = min_x + k as f32 * sw;
+                        for s in 0..=8 {
+                            let u = s as f32 / 8.0;
+                            let px = x0 + u * sw;
+                            let py = base_y + sag * (std::f32::consts::PI * u).sin();
+                            if let Some(p0) = prev {
+                                let mx = (p0.x + px) * 0.5;
+                                let my = (p0.y + py) * 0.5;
+                                if self.covered(front, mx, my) {
+                                    if open {
+                                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                                        open = false;
+                                    }
+                                } else {
+                                    if !open {
+                                        sink.BeginFigure(p0, D2D1_FIGURE_BEGIN_HOLLOW);
+                                        open = true;
+                                    }
+                                    sink.AddLine(Vector2 { x: px, y: py });
+                                }
+                            }
+                            prev = Some(Vector2 { x: px, y: py });
+                        }
+                    }
+                    if open {
+                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    }
+                    let _ = sink.Close();
+                }
+                let _ = ID2D1RenderTarget::DrawGeometry(
+                    &self.ctx,
+                    &geom,
+                    &self.garland_string_brush,
+                    1.3 * scale,
+                    None,
+                );
+            }
+
+            // Four bulbs per swag: soft glow plus a crisp colored core.
+            for k in 0..swags {
+                let x0 = min_x + k as f32 * sw;
+                for b in 0..4 {
+                    let u = (b as f32 + 0.5) / 4.0;
+                    let bx = x0 + u * sw;
+                    let by = base_y + sag * (std::f32::consts::PI * u).sin() + 3.5 * scale;
+                    let ci = bulb_index % 4;
+                    bulb_index += 1;
+                    if self.covered(front, bx, by) {
+                        continue;
+                    }
+                    let phase = bulb_index as f32 * 0.7;
+                    let s = 0.5 + 0.5 * (t * 2.6 + phase).sin();
+                    let mut boost = 0.0;
+                    let dx = cursor.0 - bx;
+                    let dy = cursor.1 - by;
+                    if dx * dx + dy * dy < 22.0 * 22.0 {
+                        boost = 0.55;
+                    }
+                    let glow_r = (9.0 + 5.0 * s + boost * 5.0) * scale;
+                    let glow = D2D1_ELLIPSE {
+                        point: Vector2 { x: bx, y: by },
+                        radiusX: glow_r,
+                        radiusY: glow_r,
+                    };
+                    let _ =
+                        ID2D1RenderTarget::FillEllipse(&self.ctx, &glow, &self.glow_brushes[ci]);
+                    let core_r = (2.7 + 0.8 * s + boost * 1.2) * scale;
+                    let core = D2D1_ELLIPSE {
+                        point: Vector2 { x: bx, y: by },
+                        radiusX: core_r * 0.78,
+                        radiusY: core_r,
+                    };
+                    let _ =
+                        ID2D1RenderTarget::FillEllipse(&self.ctx, &core, &self.bulb_brushes[ci]);
+                }
+            }
         }
     }
 }

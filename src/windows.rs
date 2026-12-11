@@ -409,6 +409,16 @@ impl WindowTracker {
         }
     }
 
+    /// Front-most tracked window containing a point (local coordinates).
+    pub fn window_at(&self, x: f32, y: f32) -> Option<usize> {
+        self.windows.iter().position(|w| {
+            x >= w.rect.left as f32
+                && x < w.rect.right as f32
+                && y >= w.rect.top as f32
+                && y < w.rect.bottom as f32
+        })
+    }
+
     pub fn pile(&self, host: Host) -> Option<&Pile> {
         match host {
             Host::Ground => Some(&self.ground),

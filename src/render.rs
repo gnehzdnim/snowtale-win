@@ -103,6 +103,8 @@ struct Buddy {
     kind: u8,
     x: f32,
     y: f32,
+    host: crate::windows::Host,
+    host_x: f32,
     dir: f32,
     speed: f32,
     phase: f32,
@@ -124,6 +126,8 @@ impl Buddy {
             kind,
             x,
             y,
+            host: crate::windows::Host::Ground,
+            host_x: 0.0,
             dir,
             speed: 42.0,
             phase: 0.0,
@@ -702,6 +706,24 @@ impl Surface {
                 continue;
             }
             b.dragging = false;
+            // Dropped onto a window? Stand on its snowy top instead of falling
+            // through it.
+            if let Some(idx) = self.tracker.window_at(b.x, b.y) {
+                let host = self.tracker.host_for_index(idx);
+                if let Some(pile) = self.tracker.pile(host) {
+                    b.host = host;
+                    b.host_x = pile.min_x;
+                    b.x = b.x.clamp(pile.min_x + 22.0, pile.min_x + pile.width - 22.0);
+                    b.y = pile.top_y - pile.height_at(b.x);
+                    b.falling = false;
+                    b.walking = true;
+                    b.chute = 0.0;
+                    b.vx = 0.0;
+                    b.vy = 0.0;
+                    any = true;
+                    continue;
+                }
+            }
             b.falling = true;
             b.chute = 0.0;
             b.vx = (b.drag_vel.0 * 0.5).clamp(-500.0, 500.0);
@@ -1419,9 +1441,15 @@ impl Surface {
                 }
                 b.x += b.vx * dt;
                 b.y += b.vy * dt;
-                if let Some((_, top)) = self.tracker.surface_at(b.x, b.y - 16.0) {
+                if let Some((idx, top)) = self.tracker.surface_at(b.x, b.y - 16.0) {
                     if b.y >= top {
                         b.y = top;
+                        b.host = self.tracker.host_for_index(idx);
+                        b.host_x = self
+                            .tracker
+                            .pile(b.host)
+                            .map(|p| p.min_x)
+                            .unwrap_or(0.0);
                         b.falling = false;
                         b.walking = true;
                         b.chute = 0.0;
@@ -1437,17 +1465,41 @@ impl Surface {
                 }
                 continue;
             }
-            b.phase += dt * 7.0;
-            b.x += b.dir * b.speed * dt;
-            if b.x < 26.0 {
-                b.x = 26.0;
-                b.dir = 1.0;
+            // Walk along whatever surface the buddy is standing on: a window
+            // top or the ground. If that surface disappears, fall.
+            let Some(pile) = self.tracker.pile(b.host) else {
+                b.falling = true;
+                b.chute = 0.0;
+                b.vx = 0.0;
+                b.vy = 0.0;
+                continue;
+            };
+            let shift = pile.min_x - b.host_x;
+            if shift.abs() > 0.01 {
+                b.x += shift;
+                b.host_x = pile.min_x;
             }
-            if b.x > self.width - 26.0 {
-                b.x = self.width - 26.0;
-                b.dir = -1.0;
+            let (lo, hi) = match b.host {
+                crate::windows::Host::Ground => (26.0, self.width - 26.0),
+                crate::windows::Host::Window(_) => {
+                    (pile.min_x + 22.0, pile.min_x + pile.width - 22.0)
+                }
+            };
+            if hi - lo < 20.0 {
+                b.dir = -b.dir;
+            } else {
+                b.phase += dt * 7.0;
+                b.x += b.dir * b.speed * dt;
+                if b.x < lo {
+                    b.x = lo;
+                    b.dir = 1.0;
+                }
+                if b.x > hi {
+                    b.x = hi;
+                    b.dir = -1.0;
+                }
             }
-            b.y = self.height - self.tracker.ground().height_at(b.x);
+            b.y = pile.top_y - pile.height_at(b.x);
         }
 
         let mut despawn = false;

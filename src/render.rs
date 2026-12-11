@@ -787,6 +787,20 @@ impl Surface {
                 life: 0.7,
             });
         }
+        // Shaking the tree drops a pair of pressies.
+        for _ in 0..2 {
+            self.gifts.push(Gift {
+                x: bx + self.festive_rng.range(-22.0, 22.0),
+                y: by + self.festive_rng.range(20.0, 40.0),
+                vx: self.festive_rng.range(-50.0, 50.0),
+                vy: self.festive_rng.range(20.0, 60.0),
+                rest: false,
+                red: self.festive_rng.unit() < 0.5,
+            });
+        }
+        while self.gifts.len() > 24 {
+            self.gifts.remove(0);
+        }
         true
     }
 

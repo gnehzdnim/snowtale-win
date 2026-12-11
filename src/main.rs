@@ -38,9 +38,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HWND_TOPMOST, IDC_ARROW, MB_ICONERROR, MB_OK, MF_SEPARATOR, MF_STRING,
     MONITORINFOF_PRIMARY, MSG, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNA, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    WNDCLASSW, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_NCHITTEST, WM_NULL,
-    WM_QUIT, WM_RBUTTONUP, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WNDCLASSW, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_NCHITTEST, WM_NULL, WM_QUIT, WM_RBUTTONUP, WS_EX_LAYERED,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CallNextHookEx, HHOOK, MSLLHOOKSTRUCT, SetWindowsHookExW, UnhookWindowsHookEx,
+    WH_MOUSE_LL,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
@@ -121,6 +123,7 @@ struct App {
     present_anomalies: u32,
     clear_only: bool,
     red_debug: bool,
+    mouse_hook: Option<HHOOK>,
 }
 
 thread_local! {
@@ -281,6 +284,21 @@ impl App {
                 TIMER_ALL_ACCESS.0,
             )?;
 
+            // Global low-level mouse hook: only used to grab/thrown snowballs
+            // and to swallow the click that starts a grab.
+            let mouse_hook = match SetWindowsHookExW(
+                WH_MOUSE_LL,
+                Some(ll_mouse_hook),
+                Some(hinstance),
+                0,
+            ) {
+                Ok(h) => Some(h),
+                Err(e) => {
+                    log.line(&format!("SetWindowsHookExW failed: {e:?}"));
+                    None
+                }
+            };
+
             let total_flakes: usize = surfaces.iter().map(|s| s.flake_count()).sum();
             log.line(&format!(
                 "ready: {total_flakes} flakes, target {:.0} fps, auto_seconds={:?}",
@@ -304,6 +322,7 @@ impl App {
                 present_anomalies: 0,
                 clear_only: args.clear_only,
                 red_debug: args.red_debug,
+                mouse_hook,
             })
         }
     }
@@ -446,8 +465,60 @@ impl App {
             .line(&format!("overlay visible = {}", self.visible));
     }
 
+    fn mouse_down(&mut self, pt: POINT) -> bool {
+        if !self.visible {
+            return false;
+        }
+        for s in &mut self.surfaces {
+            let local = (
+                (pt.x - s.rect.left) as f32,
+                (pt.y - s.rect.top) as f32,
+            );
+            if local.0 >= -4.0
+                && local.1 >= -4.0
+                && local.0 <= s.width + 4.0
+                && local.1 <= s.height + 4.0
+                && s.grab_ball(local)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn mouse_move(&mut self, pt: POINT) {
+        if !self.visible {
+            return;
+        }
+        for s in &mut self.surfaces {
+            if s.is_dragging() {
+                let local = (
+                    (pt.x - s.rect.left) as f32,
+                    (pt.y - s.rect.top) as f32,
+                );
+                s.drag_ball(local);
+            }
+        }
+    }
+
+    fn mouse_up(&mut self, pt: POINT) -> bool {
+        for s in &mut self.surfaces {
+            if s.is_dragging() {
+                let local = (
+                    (pt.x - s.rect.left) as f32,
+                    (pt.y - s.rect.top) as f32,
+                );
+                return s.release_ball(local);
+            }
+        }
+        false
+    }
+
     fn shutdown(&mut self) {
         self.log.line("shutting down");
+        if let Some(hook) = self.mouse_hook.take() {
+            let _ = unsafe { UnhookWindowsHookEx(hook) };
+        }
         self.tray.remove();
         for s in &self.surfaces {
             let _ = unsafe { DestroyWindow(s.hwnd) };
@@ -484,6 +555,32 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, _wparam: WPARAM, lparam:
 // HTTRANSPARENT as a constant usable in this module without importing the
 // (i32) Win32 constant into the match arm above.
 const HTTRANSPARENT_VALUE: isize = -1;
+
+/// Global low-level mouse hook. Only clicks that land on a snowball are
+/// swallowed; everything else is passed straight through to the desktop.
+unsafe extern "system" fn ll_mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 {
+        let msg = wparam.0 as u32;
+        let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+        match msg {
+            WM_LBUTTONDOWN => {
+                if with_app(|app| app.mouse_down(info.pt)).unwrap_or(false) {
+                    return LRESULT(1);
+                }
+            }
+            WM_MOUSEMOVE => {
+                with_app(|app| app.mouse_move(info.pt));
+            }
+            WM_LBUTTONUP => {
+                if with_app(|app| app.mouse_up(info.pt)).unwrap_or(false) {
+                    return LRESULT(1);
+                }
+            }
+            _ => {}
+        }
+    }
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
 
 unsafe fn show_tray_menu(hwnd: HWND) {
     let Ok(menu) = CreatePopupMenu() else {

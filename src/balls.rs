@@ -34,6 +34,11 @@ pub struct Ball {
     pub stack_dx: f32,
     /// 0 = none, 1 = snowman head (face + hat), 2 = snowman body (buttons).
     pub decor: u8,
+    pub dragging: bool,
+    drag_off: (f32, f32),
+    drag_prev: (f32, f32),
+    drag_last: std::time::Instant,
+    drag_vel: (f32, f32),
     dead: bool,
 }
 
@@ -184,11 +189,21 @@ impl Balls {
 
         for (id, min_x, top, _) in infos {
             let Some(&i) = index.get(&id) else { continue };
-            let (falling, below, stack_dx, br, host_x0, mut x, mut y, mut host) = {
+            let (falling, dragging, below, stack_dx, br, host_x0, mut x, mut y, mut host) = {
                 let b = &self.list[i];
-                (b.falling, b.below, b.stack_dx, b.r, b.host_x, b.x, b.y, b.host)
+                (
+                    b.falling,
+                    b.dragging,
+                    b.below,
+                    b.stack_dx,
+                    b.r,
+                    b.host_x,
+                    b.x,
+                    b.y,
+                    b.host,
+                )
             };
-            if falling {
+            if falling || dragging {
                 continue;
             }
             let mut host_x = host_x0;
@@ -217,6 +232,104 @@ impl Balls {
         }
     }
 
+    pub fn is_dragging(&self) -> bool {
+        self.list.iter().any(|b| b.dragging)
+    }
+
+    /// Grab the topmost visible ball under the cursor. Returns true when the
+    /// click was consumed by a ball.
+    pub fn grab(&mut self, pos: (f32, f32)) -> bool {
+        if self.is_dragging() {
+            return false;
+        }
+        let mut best: Option<usize> = None;
+        for i in 0..self.list.len() {
+            let b = &self.list[i];
+            if b.falling || b.dead {
+                continue;
+            }
+            let dx = pos.0 - b.x;
+            let dy = pos.1 - b.y;
+            if dx * dx + dy * dy <= (b.r + 2.0) * (b.r + 2.0) {
+                if best.map_or(true, |j| b.y < self.list[j].y) {
+                    best = Some(i);
+                }
+            }
+        }
+        let Some(i) = best else { return false };
+        let id = self.list[i].id;
+
+        // Grabbing an upper ball unstacks everything above it.
+        if self.list[i].below.is_some() {
+            let mut todo = vec![id];
+            while let Some(cur) = todo.pop() {
+                let above: Vec<u32> = self
+                    .list
+                    .iter()
+                    .filter(|b| b.below == Some(cur))
+                    .map(|b| b.id)
+                    .collect();
+                for aid in above {
+                    if let Some(j) = self.list.iter().position(|b| b.id == aid) {
+                        let b = &mut self.list[j];
+                        b.below = None;
+                        b.falling = true;
+                        b.dragging = false;
+                        b.vx = 0.0;
+                        b.vy = 25.0;
+                    }
+                    todo.push(aid);
+                }
+            }
+            self.list[i].below = None;
+        }
+
+        let b = &mut self.list[i];
+        b.dragging = true;
+        b.falling = false;
+        b.drag_off = (b.x - pos.0, b.y - pos.1);
+        b.drag_prev = pos;
+        b.drag_last = std::time::Instant::now();
+        b.drag_vel = (0.0, 0.0);
+        self.active = None;
+        true
+    }
+
+    pub fn drag_to(&mut self, pos: (f32, f32)) {
+        for b in &mut self.list {
+            if !b.dragging {
+                continue;
+            }
+            let now = std::time::Instant::now();
+            let dt = now.duration_since(b.drag_last).as_secs_f32().max(0.001);
+            b.drag_vel = (
+                (pos.0 - b.drag_prev.0) / dt,
+                (pos.1 - b.drag_prev.1) / dt,
+            );
+            b.drag_prev = pos;
+            b.drag_last = now;
+            b.x = pos.0 + b.drag_off.0;
+            b.y = pos.1 + b.drag_off.1;
+        }
+    }
+
+    /// Release any dragged ball, throwing it with the drag velocity.
+    pub fn release(&mut self, _pos: (f32, f32)) -> bool {
+        let mut any = false;
+        for b in &mut self.list {
+            if !b.dragging {
+                continue;
+            }
+            b.dragging = false;
+            b.falling = true;
+            b.below = None;
+            b.vx = (b.drag_vel.0 * 0.5).clamp(-600.0, 600.0);
+            b.vy = (b.drag_vel.1 * 0.5).clamp(-400.0, 400.0);
+            any = true;
+        }
+        any
+    }
+
     pub fn grow(&mut self, id: u32, collected: f32) {
         if let Some(b) = self.list.iter_mut().find(|b| b.id == id) {
             b.r = grow_radius(b.r, collected, self.max_r);
@@ -235,7 +348,7 @@ impl Balls {
             self.active = None;
             return;
         };
-        if self.list[ai].falling || self.list[ai].below.is_some() {
+        if self.list[ai].falling || self.list[ai].below.is_some() || self.list[ai].dragging {
             self.active = None;
             return;
         }
@@ -297,7 +410,7 @@ impl Balls {
         tracker: &WindowTracker,
         consume: &mut Vec<Consume>,
     ) {
-        if dx_cursor.abs() < 0.5 {
+        if dx_cursor.abs() < 0.5 || self.is_dragging() {
             return;
         }
         let Some((idx, top)) = tracker.hover_surface(cursor.0, cursor.1) else {
@@ -332,6 +445,11 @@ impl Balls {
             host_x: p.min_x,
             stack_dx: 0.0,
             decor: 0,
+            dragging: false,
+            drag_off: (0.0, 0.0),
+            drag_prev: (0.0, 0.0),
+            drag_last: std::time::Instant::now(),
+            drag_vel: (0.0, 0.0),
             dead: false,
         });
         self.active = Some(id);

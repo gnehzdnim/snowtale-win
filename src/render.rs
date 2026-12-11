@@ -300,6 +300,22 @@ impl Surface {
         self.tracker.snow_mass()
     }
 
+    pub fn grab_ball(&mut self, pos: (f32, f32)) -> bool {
+        self.balls.grab(pos)
+    }
+
+    pub fn drag_ball(&mut self, pos: (f32, f32)) {
+        self.balls.drag_to(pos);
+    }
+
+    pub fn release_ball(&mut self, pos: (f32, f32)) -> bool {
+        self.balls.release(pos)
+    }
+
+    pub fn is_dragging(&self) -> bool {
+        self.balls.is_dragging()
+    }
+
     /// Returns the raw Present HRESULT so the caller can log anomalies
     /// (e.g. DXGI_STATUS_OCCLUDED = 0x087A0001).
     pub fn draw(

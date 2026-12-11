@@ -99,6 +99,46 @@ pub struct Tree {
     impulse: f32,
 }
 
+struct Buddy {
+    kind: u8,
+    x: f32,
+    y: f32,
+    dir: f32,
+    speed: f32,
+    phase: f32,
+    walking: bool,
+    falling: bool,
+    dragging: bool,
+    vx: f32,
+    vy: f32,
+    drag_off: (f32, f32),
+    drag_prev: (f32, f32),
+    drag_last: std::time::Instant,
+    drag_vel: (f32, f32),
+}
+
+impl Buddy {
+    fn new(kind: u8, x: f32, y: f32, dir: f32) -> Self {
+        Self {
+            kind,
+            x,
+            y,
+            dir,
+            speed: 42.0,
+            phase: 0.0,
+            walking: true,
+            falling: false,
+            dragging: false,
+            vx: 0.0,
+            vy: 0.0,
+            drag_off: (0.0, 0.0),
+            drag_prev: (0.0, 0.0),
+            drag_last: std::time::Instant::now(),
+            drag_vel: (0.0, 0.0),
+        }
+    }
+}
+
 struct Plow {
     host: crate::windows::Host,
     x: f32,
@@ -225,6 +265,7 @@ pub struct Surface {
     plow: Option<Plow>,
     plow_timer: f32,
     plow_brush: ID2D1SolidColorBrush,
+    buddies: Vec<Buddy>,
     festive_rng: crate::snow::Rng,
     time: f32,
     pub tracker: WindowTracker,
@@ -551,6 +592,10 @@ impl Surface {
                 plow: None,
                 plow_timer: 20.0,
                 plow_brush,
+                buddies: vec![
+                    Buddy::new(0, width as f32 * 0.30, height as f32, 1.0),
+                    Buddy::new(1, width as f32 * 0.68, height as f32, -1.0),
+                ],
                 festive_rng: crate::snow::Rng::new(0xFE57A1),
                 time: 0.0,
                 tracker,
@@ -589,7 +634,76 @@ impl Surface {
     }
 
     pub fn is_dragging(&self) -> bool {
-        self.balls.is_dragging()
+        self.balls.is_dragging() || self.buddies.iter().any(|b| b.dragging)
+    }
+
+    pub fn drag_any(&mut self, pos: (f32, f32)) {
+        if self.balls.is_dragging() {
+            self.balls.drag_to(pos);
+        } else {
+            self.drag_buddy(pos);
+        }
+    }
+
+    pub fn release_any(&mut self, pos: (f32, f32)) -> bool {
+        if self.balls.is_dragging() {
+            self.balls.release(pos)
+        } else {
+            self.release_buddy()
+        }
+    }
+
+    pub fn grab_buddy(&mut self, pos: (f32, f32)) -> bool {
+        for b in &mut self.buddies {
+            if b.falling || b.dragging {
+                continue;
+            }
+            let dx = pos.0 - b.x;
+            let dy = pos.1 - (b.y - 20.0);
+            if dx * dx + dy * dy <= 18.0 * 18.0 {
+                b.dragging = true;
+                b.walking = false;
+                b.drag_off = (b.x - pos.0, b.y - pos.1);
+                b.drag_prev = pos;
+                b.drag_last = std::time::Instant::now();
+                b.drag_vel = (0.0, 0.0);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn drag_buddy(&mut self, pos: (f32, f32)) {
+        for b in &mut self.buddies {
+            if !b.dragging {
+                continue;
+            }
+            let now = std::time::Instant::now();
+            let dt = now.duration_since(b.drag_last).as_secs_f32().max(0.001);
+            b.drag_vel = (
+                (pos.0 - b.drag_prev.0) / dt,
+                (pos.1 - b.drag_prev.1) / dt,
+            );
+            b.drag_prev = pos;
+            b.drag_last = now;
+            b.x = pos.0 + b.drag_off.0;
+            b.y = pos.1 + b.drag_off.1;
+        }
+    }
+
+    fn release_buddy(&mut self) -> bool {
+        let mut any = false;
+        for b in &mut self.buddies {
+            if !b.dragging {
+                continue;
+            }
+            b.dragging = false;
+            b.falling = true;
+            b.vx = (b.drag_vel.0 * 0.5).clamp(-500.0, 500.0);
+            b.vy = (b.drag_vel.1 * 0.5).clamp(-350.0, 350.0);
+            any = true;
+        }
+        any
     }
 
     /// Screen-local clickable circles for the hook thread's hit test.
@@ -607,6 +721,11 @@ impl Surface {
             let bx = t.x_frac * self.width;
             let by = self.height - self.tracker.ground().height_at(bx) + 1.0;
             out.push((bx, by - 45.0 * t.scale, 26.0 * t.scale));
+        }
+        for b in &self.buddies {
+            if !b.falling {
+                out.push((b.x, b.y - 20.0, 18.0));
+            }
         }
         out
     }
@@ -753,6 +872,7 @@ impl Surface {
                 self.draw_balls()?;
                 self.draw_garlands(cursor_local)?;
                 self.draw_trees()?;
+                self.draw_buddies();
                 self.draw_plow();
                 self.draw_meteors();
                 self.draw_santa();
@@ -983,11 +1103,16 @@ impl Surface {
         // One long garland under the top of the work area.
         self.draw_garland(0.0, self.width, 2.0, 16.0, cursor, &[]);
 
-        // Every ordinary window gets its own string on the top edge.
+        // The front-most ordinary windows get their own string on the top edge.
+        let mut drawn = 0;
         for (i, w) in self.tracker.windows.iter().enumerate() {
-            if !w.collect || w.rect.top < 0 {
+            if !w.collect || w.rect.top < 0 || (w.rect.right - w.rect.left) < 280 {
                 continue;
             }
+            if drawn >= 5 {
+                break;
+            }
+            drawn += 1;
             let front = &self.tracker.windows[..i];
             self.draw_garland(
                 w.rect.left as f32,
@@ -1254,6 +1379,45 @@ impl Surface {
             }
         }
 
+        // Desktop buddies walk the bottom snow; while dragged they follow the
+        // cursor, and they float down under a parachute if dropped.
+        for b in &mut self.buddies {
+            if b.dragging {
+                continue;
+            }
+            if b.falling {
+                b.vy += 1500.0 * dt;
+                b.x += b.vx * dt;
+                b.y += b.vy * dt;
+                if let Some((_, top)) = self.tracker.surface_at(b.x, b.y - 16.0) {
+                    if b.y >= top {
+                        b.y = top;
+                        b.falling = false;
+                        b.walking = true;
+                        b.vx = 0.0;
+                        b.vy = 0.0;
+                    }
+                }
+                if b.y > self.height + 80.0 {
+                    b.y = self.height;
+                    b.falling = false;
+                    b.walking = true;
+                }
+                continue;
+            }
+            b.phase += dt * 7.0;
+            b.x += b.dir * b.speed * dt;
+            if b.x < 26.0 {
+                b.x = 26.0;
+                b.dir = 1.0;
+            }
+            if b.x > self.width - 26.0 {
+                b.x = self.width - 26.0;
+                b.dir = -1.0;
+            }
+            b.y = self.height - self.tracker.ground().height_at(b.x);
+        }
+
         let mut despawn = false;
         if let Some(p) = &mut self.plow {
             let pile_info = self
@@ -1346,6 +1510,156 @@ impl Surface {
 
             let identity = Matrix3x2::identity();
             let _ = self.ctx.SetTransform(&identity);
+        }
+    }
+
+    fn draw_buddies(&self) {
+        let sc = (self.height / 1080.0).clamp(0.8, 2.0) * 1.3;
+        unsafe {
+            for b in &self.buddies {
+                let bob = if b.walking && !b.falling {
+                    (b.phase).sin().abs() * 2.0 * sc
+                } else {
+                    0.0
+                };
+                let transform = Matrix3x2 {
+                    m11: b.dir * sc,
+                    m12: 0.0,
+                    m21: 0.0,
+                    m22: sc,
+                    m31: b.x,
+                    m32: b.y - bob,
+                };
+                let _ = self.ctx.SetTransform(&transform);
+                if b.kind == 0 {
+                    self.draw_puppy();
+                } else {
+                    self.draw_penguin();
+                }
+                if b.falling {
+                    let chute = D2D1_ELLIPSE {
+                        point: Vector2 { x: 0.0, y: -62.0 },
+                        radiusX: 19.0,
+                        radiusY: 11.0,
+                    };
+                    let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &chute, &self.snow_brush);
+                    let _ = ID2D1RenderTarget::DrawLine(
+                        &self.ctx,
+                        Vector2 { x: -11.0, y: -54.0 },
+                        Vector2 { x: 0.0, y: -34.0 },
+                        &self.ink_brush,
+                        0.9,
+                        None,
+                    );
+                    let _ = ID2D1RenderTarget::DrawLine(
+                        &self.ctx,
+                        Vector2 { x: 11.0, y: -54.0 },
+                        Vector2 { x: 0.0, y: -34.0 },
+                        &self.ink_brush,
+                        0.9,
+                        None,
+                    );
+                }
+            }
+            let identity = Matrix3x2::identity();
+            let _ = self.ctx.SetTransform(&identity);
+        }
+    }
+
+    fn draw_puppy(&self) {
+        unsafe {
+            let body = D2D1_ELLIPSE {
+                point: Vector2 { x: 0.0, y: -12.0 },
+                radiusX: 10.0,
+                radiusY: 8.0,
+            };
+            let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &body, &self.trunk_brush);
+            let _ = ID2D1RenderTarget::DrawLine(
+                &self.ctx,
+                Vector2 { x: -9.0, y: -12.0 },
+                Vector2 { x: -15.0, y: -18.0 },
+                &self.trunk_brush,
+                2.0,
+                None,
+            );
+            for (ex, ang) in [(-7.0f32, -0.35f32), (7.0, 0.35)] {
+                let ear = D2D1_ELLIPSE {
+                    point: Vector2 {
+                        x: ex,
+                        y: -32.0,
+                    },
+                    radiusX: 3.6,
+                    radiusY: 6.5,
+                };
+                let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &ear, &self.trunk_brush);
+                let _ = ang;
+            }
+            let head = D2D1_ELLIPSE {
+                point: Vector2 { x: 0.0, y: -27.0 },
+                radiusX: 8.0,
+                radiusY: 7.5,
+            };
+            let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &head, &self.trunk_brush);
+            let muzzle = D2D1_ELLIPSE {
+                point: Vector2 { x: 0.0, y: -24.5 },
+                radiusX: 4.5,
+                radiusY: 3.2,
+            };
+            let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &muzzle, &self.snow_brush);
+            self.fill_circle(-3.0, -29.0, 1.2, &self.ink_brush);
+            self.fill_circle(3.0, -29.0, 1.2, &self.ink_brush);
+            self.fill_circle(0.0, -25.5, 1.5, &self.ink_brush);
+            for lx in [-5.0f32, 5.0] {
+                let _ = ID2D1RenderTarget::DrawLine(
+                    &self.ctx,
+                    Vector2 { x: lx, y: -6.0 },
+                    Vector2 { x: lx, y: 0.0 },
+                    &self.trunk_brush,
+                    2.2,
+                    None,
+                );
+            }
+        }
+    }
+
+    fn draw_penguin(&self) {
+        unsafe {
+            let body = D2D1_ELLIPSE {
+                point: Vector2 { x: 0.0, y: -15.0 },
+                radiusX: 9.5,
+                radiusY: 13.0,
+            };
+            let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &body, &self.ink_brush);
+            let belly = D2D1_ELLIPSE {
+                point: Vector2 { x: 0.0, y: -13.0 },
+                radiusX: 6.5,
+                radiusY: 10.0,
+            };
+            let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &belly, &self.snow_brush);
+            let head = D2D1_ELLIPSE {
+                point: Vector2 { x: 0.0, y: -31.0 },
+                radiusX: 7.0,
+                radiusY: 6.8,
+            };
+            let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &head, &self.ink_brush);
+            self.fill_circle(-2.8, -32.0, 1.6, &self.snow_brush);
+            self.fill_circle(2.8, -32.0, 1.6, &self.snow_brush);
+            self.fill_circle(-2.8, -32.0, 0.8, &self.ink_brush);
+            self.fill_circle(2.8, -32.0, 0.8, &self.ink_brush);
+            let beak = D2D1_ELLIPSE {
+                point: Vector2 { x: 3.4, y: -29.2 },
+                radiusX: 3.0,
+                radiusY: 1.6,
+            };
+            let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &beak, &self.carrot_brush);
+            for fx in [-4.0f32, 4.0] {
+                let foot = D2D1_ELLIPSE {
+                    point: Vector2 { x: fx, y: -1.2 },
+                    radiusX: 3.0,
+                    radiusY: 1.6,
+                };
+                let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &foot, &self.carrot_brush);
+            }
         }
     }
 
@@ -1635,7 +1949,7 @@ impl Surface {
         if width < 110.0 {
             return;
         }
-        let swags = ((width / 130.0).round() as usize).max(1);
+        let swags = ((width / 160.0).round() as usize).max(1);
         let sw = width / swags as f32;
         let t = self.time;
         let scale = (self.height / 1080.0).clamp(0.8, 2.0);
@@ -1686,11 +2000,11 @@ impl Surface {
                 );
             }
 
-            // Four bulbs per swag: soft glow plus a crisp colored core.
+            // Three bulbs per swag: soft glow plus a crisp colored core.
             for k in 0..swags {
                 let x0 = min_x + k as f32 * sw;
-                for b in 0..4 {
-                    let u = (b as f32 + 0.5) / 4.0;
+                for b in 0..3 {
+                    let u = (b as f32 + 0.5) / 3.0;
                     let bx = x0 + u * sw;
                     let by = base_y + sag * (std::f32::consts::PI * u).sin() + 3.5 * scale;
                     let ci = bulb_index % 4;

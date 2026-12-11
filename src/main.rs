@@ -494,6 +494,9 @@ impl App {
                 if s.tap_tree(local) {
                     return true;
                 }
+                if s.grab_buddy(local) {
+                    return true;
+                }
             }
         }
         false
@@ -509,7 +512,7 @@ impl App {
                     (pt.0 - s.rect.left) as f32,
                     (pt.1 - s.rect.top) as f32,
                 );
-                s.drag_ball(local);
+                s.drag_any(local);
             }
         }
     }
@@ -521,7 +524,7 @@ impl App {
                     (pt.0 - s.rect.left) as f32,
                     (pt.1 - s.rect.top) as f32,
                 );
-                return s.release_ball(local);
+                return s.release_any(local);
             }
         }
         false

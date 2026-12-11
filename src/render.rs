@@ -13,8 +13,8 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_FIGURE_END_OPEN,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1RenderTarget,
-    ID2D1SolidColorBrush, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+    ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1PathGeometry,
+    ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
     D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
     D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_INTERPOLATION_MODE_LINEAR,
@@ -47,7 +47,7 @@ use windows::Win32::Graphics::Dxgi::{
 use crate::balls::{Ball, Balls, Consume};
 use crate::snow::SnowField;
 use crate::windows::{Clump, Pile, TrackedWindow, WindowTracker, COL_W};
-use windows_numerics::Vector2;
+use windows_numerics::{Matrix3x2, Vector2};
 use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
@@ -92,6 +92,53 @@ impl Gfx {
     }
 }
 
+pub struct Tree {
+    x_frac: f32,
+    phase: f32,
+    scale: f32,
+}
+
+fn make_poly(factory: &ID2D1Factory1, pts: &[Vector2]) -> Result<ID2D1PathGeometry> {
+    unsafe {
+        let geom1 = factory.CreatePathGeometry()?;
+        let geom: ID2D1PathGeometry = geom1.cast()?;
+        let sink = geom.Open()?;
+        sink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_FILLED);
+        sink.AddLines(&pts[1..]);
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink.Close()?;
+        Ok(geom)
+    }
+}
+
+fn make_tree_geometries(
+    factory: &ID2D1Factory1,
+) -> Result<([ID2D1PathGeometry; 3], ID2D1PathGeometry)> {
+    let v = |x: f32, y: f32| Vector2 { x, y };
+    let tiers = [
+        make_poly(
+            factory,
+            &[v(0.0, -38.0), v(28.0, -11.0), v(0.0, -7.0), v(-28.0, -11.0)],
+        )?,
+        make_poly(
+            factory,
+            &[v(0.0, -56.0), v(22.0, -28.0), v(0.0, -24.0), v(-22.0, -28.0)],
+        )?,
+        make_poly(
+            factory,
+            &[v(0.0, -72.0), v(15.0, -46.0), v(0.0, -42.0), v(-15.0, -46.0)],
+        )?,
+    ];
+    let mut star_pts = Vec::with_capacity(10);
+    for i in 0..10 {
+        let ang = i as f32 * std::f32::consts::PI / 5.0 - std::f32::consts::FRAC_PI_2;
+        let radius = if i % 2 == 0 { 7.2 } else { 3.2 };
+        star_pts.push(v(ang.cos() * radius, -76.0 + ang.sin() * radius));
+    }
+    let star = make_poly(factory, &star_pts)?;
+    Ok((tiers, star))
+}
+
 pub struct Surface {
     pub hwnd: HWND,
     pub rect: RECT,
@@ -115,6 +162,15 @@ pub struct Surface {
     garland_string_brush: ID2D1SolidColorBrush,
     bulb_brushes: [ID2D1SolidColorBrush; 4],
     glow_brushes: [ID2D1SolidColorBrush; 4],
+    trees: Vec<Tree>,
+    tree_tiers: [ID2D1PathGeometry; 3],
+    tree_star: ID2D1PathGeometry,
+    trunk_brush: ID2D1SolidColorBrush,
+    tier_brushes: [ID2D1SolidColorBrush; 3],
+    gift_red_brush: ID2D1SolidColorBrush,
+    gift_green_brush: ID2D1SolidColorBrush,
+    ribbon_brush: ID2D1SolidColorBrush,
+    star_brush: ID2D1SolidColorBrush,
     time: f32,
     pub tracker: WindowTracker,
     balls: Balls,
@@ -284,6 +340,85 @@ impl Surface {
             let bulb_brushes: [ID2D1SolidColorBrush; 4] = bulb_brushes.try_into().unwrap();
             let glow_brushes: [ID2D1SolidColorBrush; 4] = glow_brushes.try_into().unwrap();
 
+            let (tree_tiers, tree_star) = make_tree_geometries(&d2d_factory)?;
+            let trunk_color = D2D1_COLOR_F {
+                r: 0.44,
+                g: 0.25,
+                b: 0.13,
+                a: 1.0,
+            };
+            let trunk_brush = ctx.CreateSolidColorBrush(&trunk_color, None)?;
+            let tier_colors = [
+                (0.08f32, 0.36f32, 0.20f32),
+                (0.10, 0.44, 0.25),
+                (0.13, 0.52, 0.29),
+            ];
+            let mut tier_brushes_v: Vec<ID2D1SolidColorBrush> = Vec::new();
+            for (r, g, b) in tier_colors {
+                tier_brushes_v.push(ctx.CreateSolidColorBrush(
+                    &D2D1_COLOR_F { r, g, b, a: 1.0 },
+                    None,
+                )?);
+            }
+            let tier_brushes: [ID2D1SolidColorBrush; 3] = tier_brushes_v.try_into().unwrap();
+            let gift_red_brush = ctx.CreateSolidColorBrush(
+                &D2D1_COLOR_F {
+                    r: 0.86,
+                    g: 0.20,
+                    b: 0.24,
+                    a: 1.0,
+                },
+                None,
+            )?;
+            let gift_green_brush = ctx.CreateSolidColorBrush(
+                &D2D1_COLOR_F {
+                    r: 0.14,
+                    g: 0.50,
+                    b: 0.28,
+                    a: 1.0,
+                },
+                None,
+            )?;
+            let ribbon_brush = ctx.CreateSolidColorBrush(
+                &D2D1_COLOR_F {
+                    r: 0.98,
+                    g: 0.80,
+                    b: 0.28,
+                    a: 1.0,
+                },
+                None,
+            )?;
+            let star_brush = ctx.CreateSolidColorBrush(
+                &D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 0.84,
+                    b: 0.22,
+                    a: 1.0,
+                },
+                None,
+            )?;
+            let tree_scale = (height as f32 / 1080.0).clamp(1.0, 2.0) * 0.9;
+            let trees = if width >= 900 {
+                vec![
+                    Tree {
+                        x_frac: 0.16,
+                        phase: 0.0,
+                        scale: tree_scale,
+                    },
+                    Tree {
+                        x_frac: 0.84,
+                        phase: 1.7,
+                        scale: tree_scale,
+                    },
+                ]
+            } else {
+                vec![Tree {
+                    x_frac: 0.8,
+                    phase: 0.7,
+                    scale: tree_scale,
+                }]
+            };
+
             let snow = SnowField::new(width as f32, height as f32, flake_count, seed);
 
             Ok(Self {
@@ -309,6 +444,15 @@ impl Surface {
                 garland_string_brush,
                 bulb_brushes,
                 glow_brushes,
+                trees,
+                tree_tiers,
+                tree_star,
+                trunk_brush,
+                tier_brushes,
+                gift_red_brush,
+                gift_green_brush,
+                ribbon_brush,
+                star_brush,
                 time: 0.0,
                 tracker,
                 balls,
@@ -439,6 +583,7 @@ impl Surface {
                 self.draw_piles()?;
                 self.draw_balls()?;
                 self.draw_garlands(cursor_local)?;
+                self.draw_trees()?;
 
                 // Snow shaken off by a dragged window.
                 for c in &self.clumps {
@@ -680,6 +825,125 @@ impl Surface {
             );
         }
         Ok(())
+    }
+
+    fn draw_trees(&self) -> Result<()> {
+        unsafe {
+            for tree in &self.trees {
+                let base_x = tree.x_frac * self.width;
+                let ground_h = self.tracker.ground().height_at(base_x);
+                let base_y = self.height - ground_h + 1.0;
+                let angle = (self.time * 0.55 + tree.phase).sin() * 0.018;
+                let s = tree.scale;
+                let (sn, cs) = angle.sin_cos();
+                let transform = Matrix3x2 {
+                    m11: s * cs,
+                    m12: s * sn,
+                    m21: -s * sn,
+                    m22: s * cs,
+                    m31: base_x,
+                    m32: base_y,
+                };
+                let _ = self.ctx.SetTransform(&transform);
+
+                let trunk = D2D_RECT_F {
+                    left: -5.5,
+                    top: -14.0,
+                    right: 5.5,
+                    bottom: 0.0,
+                };
+                let _ = ID2D1RenderTarget::FillRectangle(&self.ctx, &trunk, &self.trunk_brush);
+
+                for (i, geom) in self.tree_tiers.iter().enumerate() {
+                    let _ = ID2D1RenderTarget::FillGeometry(
+                        &self.ctx,
+                        geom,
+                        &self.tier_brushes[i],
+                        None,
+                    );
+                }
+
+                // Snow catching on each tier's lower edge.
+                let edges = [(-28.0f32, -11.0f32), (-22.0, -28.0), (-15.0, -46.0)];
+                for (hw, by) in edges {
+                    let _ = ID2D1RenderTarget::DrawLine(
+                        &self.ctx,
+                        Vector2 {
+                            x: -hw * 0.85,
+                            y: by + 1.5,
+                        },
+                        Vector2 { x: 0.0, y: by + 5.0 },
+                        &self.snow_brush,
+                        2.0,
+                        None,
+                    );
+                    let _ = ID2D1RenderTarget::DrawLine(
+                        &self.ctx,
+                        Vector2 { x: 0.0, y: by + 5.0 },
+                        Vector2 {
+                            x: hw * 0.85,
+                            y: by + 1.5,
+                        },
+                        &self.snow_brush,
+                        2.0,
+                        None,
+                    );
+                }
+
+                self.draw_gift(-15.0, -5.0, 11.0, &self.gift_red_brush);
+                self.draw_gift(14.0, -4.5, 10.0, &self.gift_green_brush);
+
+                let baubles = [
+                    (-8.0f32, -30.0f32, 0usize),
+                    (9.0, -34.0, 1),
+                    (-4.0, -52.0, 2),
+                    (6.0, -50.0, 0),
+                ];
+                for (bx, by, ci) in baubles {
+                    let e = D2D1_ELLIPSE {
+                        point: Vector2 { x: bx, y: by },
+                        radiusX: 2.2,
+                        radiusY: 2.2,
+                    };
+                    let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &e, &self.bulb_brushes[ci]);
+                }
+
+                let glow = D2D1_ELLIPSE {
+                    point: Vector2 { x: 0.0, y: -76.0 },
+                    radiusX: 11.0,
+                    radiusY: 11.0,
+                };
+                let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &glow, &self.glow_brushes[1]);
+                let _ = ID2D1RenderTarget::FillGeometry(
+                    &self.ctx,
+                    &self.tree_star,
+                    &self.star_brush,
+                    None,
+                );
+            }
+            let identity = Matrix3x2::identity();
+            let _ = self.ctx.SetTransform(&identity);
+        }
+        Ok(())
+    }
+
+    fn draw_gift(&self, cx: f32, cy: f32, size: f32, brush: &ID2D1SolidColorBrush) {
+        unsafe {
+            let box_rect = D2D_RECT_F {
+                left: cx - size * 0.5,
+                top: cy - size * 0.43,
+                right: cx + size * 0.5,
+                bottom: cy + size * 0.43,
+            };
+            let _ = ID2D1RenderTarget::FillRectangle(&self.ctx, &box_rect, brush);
+            let ribbon = D2D_RECT_F {
+                left: cx - 1.1,
+                top: cy - size * 0.43,
+                right: cx + 1.1,
+                bottom: cy + size * 0.43,
+            };
+            let _ = ID2D1RenderTarget::FillRectangle(&self.ctx, &ribbon, &self.ribbon_brush);
+        }
     }
 
     fn covered(&self, front: &[TrackedWindow], x: f32, y: f32) -> bool {

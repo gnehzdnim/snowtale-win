@@ -9,39 +9,43 @@
 #![allow(non_snake_case, unsafe_op_in_unsafe_fn)]
 
 use snowtale_win::render::{Gfx, Surface};
-use snowtale_win::{log, stats, tray};
+use snowtale_win::{log, single_instance, stats, tray, update};
 
 use std::cell::RefCell;
+use std::ffi::OsString;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::{
-    GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
 };
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::{
-    CreateMutexW, CreateWaitableTimerExW, GetCurrentThreadId, SetWaitableTimer,
-    WaitForSingleObject, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS,
+    CreateWaitableTimerExW, GetCurrentThreadId, SetWaitableTimer, WaitForSingleObject,
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS,
 };
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+use windows::Win32::UI::Shell::{ShellExecuteW, NIN_BALLOONUSERCLICK};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetCursorPos, GetSystemMetrics, LoadCursorW, LoadIconW, MessageBoxW,
     PeekMessageW,
     PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
     SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
-    HWND_TOPMOST, IDC_ARROW, MB_ICONERROR, MB_OK, MF_SEPARATOR, MF_STRING,
+    HWND_TOPMOST, IDC_ARROW, IDNO, IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION,
+    MB_OK, MB_YESNO, MB_YESNOCANCEL, MESSAGEBOX_STYLE, MF_SEPARATOR, MF_STRING,
     MONITORINFOF_PRIMARY, MSG, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNA, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNA, SW_SHOWNORMAL, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON,
     WNDCLASSW, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_NCHITTEST, WM_NULL, WM_QUIT, WM_RBUTTONUP, WS_EX_LAYERED,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
@@ -72,6 +76,14 @@ struct Args {
     clear_only: bool,
     red_debug: bool,
     full: bool,
+    version: bool,
+    no_update: bool,
+    after_update: bool,
+    log: bool,
+    #[cfg(debug_assertions)]
+    update_api: Option<String>,
+    #[cfg(debug_assertions)]
+    update_yes: bool,
 }
 
 impl Args {
@@ -84,6 +96,14 @@ impl Args {
             clear_only: false,
             red_debug: false,
             full: false,
+            version: false,
+            no_update: false,
+            after_update: false,
+            log: false,
+            #[cfg(debug_assertions)]
+            update_api: None,
+            #[cfg(debug_assertions)]
+            update_yes: false,
         };
         let mut it = std::env::args().skip(1);
         while let Some(a) = it.next() {
@@ -107,6 +127,18 @@ impl Args {
                 "--clear-only" => args.clear_only = true,
                 "--red" => args.red_debug = true,
                 "--full" => args.full = true,
+                "--version" => args.version = true,
+                "--no-update" => args.no_update = true,
+                "--after-update" => args.after_update = true,
+                "--log" => args.log = true,
+                #[cfg(debug_assertions)]
+                "--update-api" => {
+                    if let Some(v) = it.next() {
+                        args.update_api = Some(v);
+                    }
+                }
+                #[cfg(debug_assertions)]
+                "--update-yes" => args.update_yes = true,
                 _ => {}
             }
         }
@@ -138,24 +170,141 @@ struct App {
     clear_only: bool,
     red_debug: bool,
     hook_thread: Option<JoinHandle<()>>,
+    update_available: Option<update::ReleaseInfo>,
+    update_manual: bool,
+    update_user_download: bool,
+    update_page_url: Option<String>,
+    update_busy: bool,
+    update_progress: Option<u32>,
+    next_update_check: Option<Instant>,
+    update_api: Option<String>,
+    update_auto_yes: bool,
+    after_update: bool,
+    cleanup_done: bool,
+    original_args: Vec<OsString>,
 }
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
 }
 
+fn with_borrow_mut<T, R>(
+    cell: &RefCell<Option<T>>,
+    f: impl FnOnce(&mut T) -> R,
+) -> Option<R> {
+    cell.try_borrow_mut()
+        .ok()
+        .and_then(|mut slot| slot.as_mut().map(f))
+}
+
 fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
-    APP.with(|cell| cell.borrow_mut().as_mut().map(f))
+    APP.with(|cell| with_borrow_mut(cell, f))
+}
+
+enum UpdateAction {
+    Prompt(update::ReleaseInfo),
+    Message(String, MESSAGEBOX_STYLE),
+    MessageOpenPage(String, MESSAGEBOX_STYLE, String),
+}
+
+fn failure_action(
+    manual: bool,
+    user_download: bool,
+    error: &str,
+    page_url: &str,
+) -> Option<UpdateAction> {
+    if !(manual || user_download) {
+        return None;
+    }
+    Some(UpdateAction::MessageOpenPage(
+        format!("更新失败：\n{error}\n\n要打开发布页手动下载吗？"),
+        MB_YESNO | MB_ICONERROR,
+        page_url.to_string(),
+    ))
+}
+
+fn show_message(hwnd: HWND, text: &str, flags: MESSAGEBOX_STYLE) {
+    let text: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let _ = MessageBoxW(
+            Some(hwnd),
+            PCWSTR(text.as_ptr()),
+            w!("SnowTale"),
+            flags,
+        );
+    }
+}
+
+fn ask_message(hwnd: HWND, text: &str, flags: MESSAGEBOX_STYLE) -> i32 {
+    let text: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        MessageBoxW(
+            Some(hwnd),
+            PCWSTR(text.as_ptr()),
+            w!("SnowTale"),
+            flags,
+        )
+        .0
+    }
+}
+
+fn open_url(url: &str) {
+    let url: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let _ = ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(url.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+fn handle_update_action(hwnd: HWND, action: UpdateAction) {
+    match action {
+        UpdateAction::Prompt(info) => {
+            if info.sha256.is_none() {
+                show_message(
+                    hwnd,
+                    "该版本未提供 SHA-256 校验值，无法自动安装。将打开发布页。",
+                    MB_OK | MB_ICONINFORMATION,
+                );
+                open_url(&info.page_url);
+                return;
+            }
+            let text = format!(
+                "发现新版本 v{}（当前 v{}）。\n\n更新来自 GitHub Releases，当前构建未做代码签名。\n安装后 SnowTale 会自动重启。\n\n现在下载并安装吗？",
+                info.version,
+                update::VERSION
+            );
+            match ask_message(hwnd, &text, MB_YESNOCANCEL | MB_ICONQUESTION) {
+                result if result == IDYES.0 => {
+                    with_app(|app| app.begin_download(info, true));
+                }
+                result if result == IDNO.0 => open_url(&info.page_url),
+                _ => {}
+            }
+        }
+        UpdateAction::Message(text, flags) => show_message(hwnd, &text, flags),
+        UpdateAction::MessageOpenPage(text, flags, page) => {
+            if ask_message(hwnd, &text, flags) == IDYES.0 {
+                open_url(&page);
+            }
+        }
+    }
 }
 
 impl App {
-    fn new(args: Args) -> windows::core::Result<Self> {
-        let mut log = log::Log::new();
+    fn new(args: Args, log_enabled: bool) -> windows::core::Result<Self> {
+        let mut log = log::Log::new(log_enabled);
+        update::install::cleanup_stale(&update::updates_dir());
         unsafe {
             let hinstance = windows::Win32::System::LibraryLoader::GetModuleHandleW(None::<&PCWSTR>)?
                 .into();
 
-            // Icon embedded from app.rc (resource id 1).
+            // Icon/VERSIONINFO embedded by build.rs (resource id 1).
             let app_icon = LoadIconW(Some(hinstance), PCWSTR(1 as *const u16)).unwrap_or_default();
             if app_icon.0.is_null() {
                 log.line("warning: embedded app icon (resource 1) not found");
@@ -315,6 +464,38 @@ impl App {
                 args.target_fps, args.auto_seconds
             ));
 
+            let original_args: Vec<OsString> = std::env::args_os().skip(1).collect();
+            let auto_check = !args.no_update
+                && !args.after_update
+                && args.auto_seconds.is_none()
+                && cfg!(not(debug_assertions));
+            #[cfg(debug_assertions)]
+            let update_api = args
+                .update_api
+                .clone()
+                .filter(|url| update::is_loopback_url(url));
+            #[cfg(not(debug_assertions))]
+            let update_api: Option<String> = None;
+            #[cfg(debug_assertions)]
+            if args.update_api.is_some() && update_api.is_none() {
+                log.line("warning: ignoring non-loopback --update-api");
+            }
+            #[cfg(debug_assertions)]
+            let forced_check = update_api.is_some();
+            #[cfg(not(debug_assertions))]
+            let forced_check = false;
+            let next_update_check = if forced_check {
+                Some(Instant::now())
+            } else if auto_check {
+                Some(Instant::now() + Duration::from_secs(5))
+            } else {
+                None
+            };
+            #[cfg(debug_assertions)]
+            let update_auto_yes = args.update_yes;
+            #[cfg(not(debug_assertions))]
+            let update_auto_yes = false;
+
             Ok(Self {
                 log,
                 surfaces,
@@ -333,6 +514,18 @@ impl App {
                 clear_only: args.clear_only,
                 red_debug: args.red_debug,
                 hook_thread,
+                update_available: None,
+                update_manual: false,
+                update_user_download: false,
+                update_page_url: None,
+                update_busy: false,
+                update_progress: None,
+                next_update_check,
+                update_api,
+                update_auto_yes,
+                after_update: args.after_update,
+                cleanup_done: false,
+                original_args,
             })
         }
     }
@@ -342,6 +535,13 @@ impl App {
         let dt = (now - self.last_frame).as_secs_f32().clamp(0.0, 0.1);
         self.last_frame = now;
         self.stats.frame();
+        self.tick_updates(now);
+
+        if !self.cleanup_done && self.after_update && self.start.elapsed() >= Duration::from_secs(10) {
+            self.cleanup_done = true;
+            update::install::cleanup_old_current();
+            self.log.line("update cleanup: removed old executable if present");
+        }
 
         if let Some(s) = self.stats.maybe_sample() {
             let flakes: usize = self.surfaces.iter().map(|s| s.flake_count()).sum();
@@ -580,7 +780,201 @@ impl App {
         }
     }
 
+    fn tick_updates(&mut self, now: Instant) {
+        if let Some(due) = self.next_update_check {
+            if now >= due {
+                self.next_update_check = Some(now + Duration::from_secs(24 * 60 * 60));
+                if !update::is_busy() {
+                    self.start_update_check(false);
+                }
+            }
+        }
+
+        if let Some(progress) = update::progress_percent() {
+            if self.update_progress != Some(progress) {
+                self.update_progress = Some(progress);
+                self.tray.set_tip(&format!("正在下载更新 {progress}%…"));
+            }
+        }
+    }
+
+    fn start_update_check(&mut self, manual: bool) {
+        if update::is_busy() || self.update_busy {
+            return;
+        }
+        let url = self
+            .update_api
+            .clone()
+            .unwrap_or_else(|| update::DEFAULT_API_URL.to_string());
+        self.update_manual = manual;
+        self.update_busy = true;
+        self.log
+            .line(&format!("update check started (manual={manual})"));
+        update::start_check(self.surfaces[0].hwnd, url);
+    }
+
+    fn on_update_event(&mut self) -> Option<UpdateAction> {
+        self.update_busy = false;
+        self.update_progress = None;
+        let Some(event) = update::take_event() else {
+            return None;
+        };
+        match event {
+            update::UpdateEvent::Available(info) => {
+                self.log
+                    .line(&format!("update available: v{}", info.version));
+                self.update_available = Some(info.clone());
+                if self.update_auto_yes {
+                    self.begin_download(info, false);
+                    None
+                } else if self.update_manual {
+                    self.update_manual = false;
+                    Some(UpdateAction::Prompt(info))
+                } else {
+                    self.tray.show_balloon(
+                        "SnowTale 更新",
+                        &format!(
+                            "发现新版本 v{}（当前 v{}）",
+                            info.version,
+                            update::VERSION
+                        ),
+                    );
+                    None
+                }
+            }
+            update::UpdateEvent::UpToDate => {
+                self.log.line("update check: up to date");
+                if self.update_manual {
+                    self.update_manual = false;
+                    Some(UpdateAction::Message(
+                        format!("已是最新版本 v{}。", update::VERSION),
+                        MB_OK | MB_ICONINFORMATION,
+                    ))
+                } else {
+                    None
+                }
+            }
+            update::UpdateEvent::Failed(error) => {
+                self.log.line(&format!("update failed: {error}"));
+                self.tray.reset_tip();
+                let page = self
+                    .update_page_url
+                    .clone()
+                    .unwrap_or_else(|| update::RELEASES_PAGE.to_string());
+                let action = failure_action(
+                    self.update_manual,
+                    self.update_user_download,
+                    &error,
+                    &page,
+                );
+                self.update_manual = false;
+                self.update_user_download = false;
+                action
+            }
+            update::UpdateEvent::Downloaded(info, path) => {
+                self.log.line(&format!(
+                    "update downloaded: v{} at {}",
+                    info.version,
+                    path.display()
+                ));
+                self.tray.reset_tip();
+                self.update_available = None;
+                let page = self
+                    .update_page_url
+                    .take()
+                    .unwrap_or_else(|| update::RELEASES_PAGE.to_string());
+
+                match update::install::install(&path) {
+                    Ok(target) => {
+                        let args = self.restart_args();
+                        match update::install::spawn_new(&target, &args) {
+                            Ok(()) => {
+                                self.log.line("update installed; restarting");
+                                unsafe {
+                                    PostQuitMessage(0);
+                                }
+                                None
+                            }
+                            Err(error) => {
+                                self.log
+                                    .line(&format!("update spawn failed: {error}"));
+                                match update::install::rollback(&target) {
+                                    Ok(()) => Some(UpdateAction::Message(
+                                        format!(
+                                            "无法启动新版本，已回滚到当前版本。\n{error}"
+                                        ),
+                                        MB_OK | MB_ICONERROR,
+                                    )),
+                                    Err(rollback_error) => {
+                                        self.log.line(&format!(
+                                            "update rollback failed: {rollback_error}"
+                                        ));
+                                        Some(UpdateAction::MessageOpenPage(
+                                            format!(
+                                                "无法启动新版本，且回滚失败。\n请手动把\n{}\n改回\n{}\n\n要打开发布页吗？",
+                                                target.old_path.display(),
+                                                target.exe_path.display()
+                                            ),
+                                            MB_YESNO | MB_ICONERROR,
+                                            page,
+                                        ))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        self.log
+                            .line(&format!("update install failed: {error}"));
+                        Some(UpdateAction::MessageOpenPage(
+                            format!(
+                                "无法自动替换程序文件：\n{error}\n\n已下载到：\n{}\n\n要打开发布页吗？",
+                                path.display()
+                            ),
+                            MB_YESNO | MB_ICONERROR,
+                            page,
+                        ))
+                    }
+                }
+            }
+        }
+    }
+
+    fn begin_download(&mut self, info: update::ReleaseInfo, user_initiated: bool) {
+        if self.update_busy {
+            return;
+        }
+        self.update_user_download = user_initiated;
+        self.update_page_url = Some(info.page_url.clone());
+        self.log
+            .line(&format!("update download started: v{}", info.version));
+        self.update_busy = true;
+        self.update_progress = Some(0);
+        self.tray.set_tip("正在下载更新 0%…");
+        update::start_download(self.surfaces[0].hwnd, info);
+    }
+
+    fn restart_args(&self) -> Vec<OsString> {
+        let mut out = Vec::new();
+        let mut skip_next = false;
+        for arg in &self.original_args {
+            if skip_next {
+                skip_next = false;
+                continue;
+            }
+            let text = arg.to_string_lossy();
+            match text.as_ref() {
+                "--after-update" | "--update-yes" | "--no-update" => {}
+                #[cfg(debug_assertions)]
+                "--update-api" => skip_next = true,
+                _ => out.push(arg.clone()),
+            }
+        }
+        out
+    }
+
     fn shutdown(&mut self) {
+        update::cancel();
         self.log.line("shutting down");
         if let Some(thread) = self.hook_thread.take() {
             let mut tid = HOOK_TID.load(Ordering::SeqCst);
@@ -613,6 +1007,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, _wparam: WPARAM, lparam:
                 show_tray_menu(hwnd);
             } else if event == WM_LBUTTONUP {
                 with_app(|app| app.toggle_visible());
+            } else if event == NIN_BALLOONUSERCLICK {
+                if let Some(info) = with_app(|app| app.update_available.clone()).flatten() {
+                    handle_update_action(hwnd, UpdateAction::Prompt(info));
+                }
+            }
+            return LRESULT(0);
+        }
+        m if m == update::WM_UPDATE_EVENT => {
+            if let Some(action) = with_app(|app| app.on_update_event()).flatten() {
+                handle_update_action(hwnd, action);
             }
             return LRESULT(0);
         }
@@ -702,7 +1106,20 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     let Ok(menu) = CreatePopupMenu() else {
         return;
     };
+    let (available, busy) =
+        with_app(|app| (app.update_available.clone(), app.update_busy)).unwrap_or((None, false));
+
     let _ = AppendMenuW(menu, MF_STRING, 1, w!("暂停 / 继续"));
+    let _ = AppendMenuW(menu, MF_STRING, 3, w!("检查更新"));
+    if let Some(info) = &available {
+        if !busy {
+            let label: Vec<u16> = format!("下载并安装更新 v{}", info.version)
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let _ = AppendMenuW(menu, MF_STRING, 4, PCWSTR(label.as_ptr()));
+        }
+    }
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(menu, MF_STRING, 2, w!("退出 SnowTale"));
     let _ = SetForegroundWindow(hwnd);
@@ -726,6 +1143,14 @@ unsafe fn show_tray_menu(hwnd: HWND) {
             with_app(|app| app.toggle_visible());
         }
         2 => unsafe { PostQuitMessage(0) },
+        3 => {
+            with_app(|app| app.start_update_check(true));
+        }
+        4 => {
+            if let Some(info) = with_app(|app| app.update_available.clone()).flatten() {
+                handle_update_action(hwnd, UpdateAction::Prompt(info));
+            }
+        }
         _ => {}
     }
 }
@@ -781,26 +1206,44 @@ fn idle_seconds() -> u32 {
 }
 
 fn main() {
-    unsafe {
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-
-        // Single instance: leak the handle so it stays alive for the process
-        // lifetime (otherwise the named mutex is destroyed immediately).
-        if let Ok(mutex) = CreateMutexW(None, false, w!("Local\\SnowTaleWin.SingleInstance")) {
-            if GetLastError() == ERROR_ALREADY_EXISTS {
-                return;
-            }
-            // A raw HANDLE has no Drop impl, so this keeps the named mutex
-            // alive for the whole process without explicitly closing it.
-            let _ = mutex;
-        }
+    let args = Args::parse();
+    let log_enabled = cfg!(debug_assertions) || args.log;
+    if args.version {
+        let mut log = log::Log::new(log_enabled);
+        log.line(&format!(
+            "SnowTale for Windows version={}",
+            env!("SNOWTALE_VERSION")
+        ));
+        return;
     }
 
-    let args = Args::parse();
-    let app = match App::new(args) {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+
+    let wait = if args.after_update {
+        Duration::from_secs(15)
+    } else {
+        Duration::ZERO
+    };
+    let Some(_instance) = single_instance::acquire(single_instance::APP_MUTEX, wait) else {
+        if args.after_update {
+            unsafe {
+                let _ = MessageBoxW(
+                    None,
+                    w!("旧版 SnowTale 仍在运行，新版本已就位，将在下次启动时生效。"),
+                    w!("SnowTale"),
+                    MB_OK | MB_ICONERROR,
+                );
+            }
+        }
+        return;
+    };
+
+    let app = match App::new(args, log_enabled) {
         Ok(app) => app,
         Err(e) => {
-            let mut log = log::Log::new();
+            let mut log = log::Log::new(log_enabled);
             log.line(&format!("FATAL startup error: {e:?}"));
             unsafe {
                 let _ = MessageBoxW(
@@ -845,4 +1288,40 @@ fn main() {
         }
     });
 
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+
+    #[test]
+    fn reentrant_borrow_returns_none_instead_of_panicking() {
+        let cell = RefCell::new(Some(1));
+        let outer = with_borrow_mut(&cell, |value| {
+            *value += 1;
+            let inner = with_borrow_mut(&cell, |value| *value += 1);
+            assert!(inner.is_none(), "re-entrant borrow must be refused");
+            *value
+        });
+        assert_eq!(outer, Some(2));
+        assert_eq!(*cell.borrow(), Some(2));
+    }
+
+    #[test]
+    fn user_initiated_failure_alerts_with_release_page() {
+        let action = failure_action(false, true, "boom", "https://example.invalid/releases")
+            .expect("user-initiated failure must alert");
+        match action {
+            UpdateAction::MessageOpenPage(text, _, page) => {
+                assert!(text.contains("boom"));
+                assert_eq!(page, "https://example.invalid/releases");
+            }
+            _ => panic!("wrong action"),
+        }
+    }
+
+    #[test]
+    fn background_failure_is_silent() {
+        assert!(failure_action(false, false, "boom", "https://example.invalid").is_none());
+    }
 }

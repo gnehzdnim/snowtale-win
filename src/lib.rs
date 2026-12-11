@@ -4,7 +4,9 @@
 pub mod balls;
 pub mod log;
 pub mod render;
+pub mod single_instance;
 pub mod snow;
 pub mod stats;
 pub mod tray;
+pub mod update;
 pub mod windows;

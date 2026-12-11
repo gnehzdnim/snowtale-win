@@ -30,6 +30,7 @@
 - 四位桌面伙伴（小狗、企鹅、小麋鹿、姜饼人）沿底部雪面行走，
   可以抓起拖动，松手后撑降落伞缓缓落下
 - 托盘图标、Ctrl+Alt+Q 退出、空闲自动降帧、屏幕左上角实时 FPS/CPU/GPU/内存
+- 从 v0.1.2 起支持自动检查 GitHub Releases，确认后下载、校验 SHA-256 并重启更新
 
 ## 使用
 
@@ -49,7 +50,18 @@ VC++ 运行库、MinGW 运行库或 WebView2。多显示器与高 DPI 已支持�
 | 按住伙伴拖动 | 抓起伙伴，松手撑伞降落 |
 
 > 托盘图标可能默认收在任务栏右侧的 “^” 溢出区里，把它拖到常显区域即可。
-> 程序会在 exe 同目录写 `snowtale.log`，仅供排查问题使用。
+> Release 版本默认不写日志；需要排查问题时加 `--log`，日志写到
+> `%LOCALAPPDATA%\SnowTale\snowtale.log`。Debug 构建始终在 exe 同目录写 `snowtale.log`。
+
+## 更新
+
+- 从 v0.1.2 起，Release 版本会在启动约 5 秒后检查 GitHub Releases，之后每 24 小时一次；
+  托盘右键菜单里也有“检查更新”。
+- 发现新版本后先提示，用户确认后才下载；下载完成会校验 SHA-256，再替换并自动重启。
+- 只从 GitHub Releases（HTTPS）下载，校验值来自 Release 资源。当前构建**未做代码签名**，
+  SmartScreen 可能提示“未知发布者”。
+- 不需要联网检查时，用 `--no-update` 启动即可完全关闭。
+- v0.1.1 及更早版本没有更新器，需要手动安装一次 v0.1.2，之后才能自动更新。
 
 ## 测试环境
 
@@ -84,6 +96,8 @@ cargo build --release --bin snowtale-win
 | `--small` | 只在小窗口里渲染（调试用） |
 | `--full` | 覆盖整个显示器（含任务栏），默认只覆盖工作区 |
 | `--clear-only` / `--red` | 只清屏 / 纯红测试帧 |
+| `--no-update` | 关闭自动更新检查 |
+| `--log` | 写日志到 `%LOCALAPPDATA%\SnowTale\snowtale.log`（Release 默认关闭） |
 
 ## 代码结构
 
@@ -95,7 +109,10 @@ cargo build --release --bin snowtale-win
 | `src/windows.rs` | 窗口枚举、窗口顶部雪堆、地面雪堆、遮挡 |
 | `src/balls.rs` | 雪球滚动 / 下落 / 堆叠 |
 | `src/stats.rs` | FPS、进程 CPU/内存、PDH GPU 占用 |
-| `src/tray.rs` | 运行时生成托盘雪花图标 |
+| `src/tray.rs` | 托盘图标、气泡与提示文本 |
+| `src/update/` | 更新检查、WinHTTP 下载、SHA-256、替换重启 |
+| `src/single_instance.rs` | 单实例互斥量（更新重启时等待旧进程退出） |
+| `src/bin/update_server.rs` | 本地更新测试服务器（开发用） |
 
 > **重要**：`Surface::new` 里 DirectComposition/Direct2D 的初始化顺序不能随意调整。
 > 如果在合成目标接好之前创建 D2D 设备/目标，`Present` 会返回成功但画面永远不显示。

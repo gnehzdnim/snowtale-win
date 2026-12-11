@@ -9,13 +9,15 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Graphics::Gdi::BI_RGB;
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateIconIndirect, DestroyIcon, HICON, ICONINFO, IDI_APPLICATION, LoadIconW, WM_APP,
 };
 
 pub const TRAY_CALLBACK: u32 = WM_APP + 1;
+pub const TIP: &str = "SnowTale — 暂停/继续、退出";
 
 pub struct Tray {
     hwnd: windows::Win32::Foundation::HWND,
@@ -44,10 +46,7 @@ impl Tray {
         data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         data.uCallbackMessage = TRAY_CALLBACK;
         data.hIcon = icon;
-        let tip: Vec<u16> = "SnowTale — 暂停/继续、退出".encode_utf16().collect();
-        for (dst, src) in data.szTip.iter_mut().zip(tip.iter()).take(127) {
-            *dst = *src;
-        }
+        copy_wide(&mut data.szTip, TIP);
         let added = unsafe { Shell_NotifyIconW(NIM_ADD, &data).as_bool() };
         Self {
             hwnd,
@@ -55,6 +54,46 @@ impl Tray {
             owned,
             added,
         }
+    }
+
+    /// Replace the hover tooltip (used for download progress).
+    pub fn set_tip(&self, text: &str) {
+        if !self.added {
+            return;
+        }
+        let mut data = self.base_data();
+        data.uFlags = NIF_TIP;
+        copy_wide(&mut data.szTip, text);
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
+        }
+    }
+
+    pub fn reset_tip(&self) {
+        self.set_tip(TIP);
+    }
+
+    /// Show a balloon notification from the tray icon.
+    pub fn show_balloon(&self, title: &str, text: &str) {
+        if !self.added {
+            return;
+        }
+        let mut data = self.base_data();
+        data.uFlags = NIF_INFO;
+        data.dwInfoFlags = NIIF_INFO;
+        copy_wide(&mut data.szInfoTitle, title);
+        copy_wide(&mut data.szInfo, text);
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
+        }
+    }
+
+    fn base_data(&self) -> NOTIFYICONDATAW {
+        let mut data = NOTIFYICONDATAW::default();
+        data.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+        data.hWnd = self.hwnd;
+        data.uID = 1;
+        data
     }
 
     pub fn remove(&mut self) {
@@ -80,6 +119,19 @@ impl Drop for Tray {
             }
         }
     }
+}
+
+/// Copy a UTF-16 string into a fixed-size NOTIFYICONDATAW field, NUL-terminated.
+fn copy_wide(dst: &mut [u16], src: &str) {
+    let mut i = 0;
+    for unit in src.encode_utf16() {
+        if i + 1 >= dst.len() {
+            break;
+        }
+        dst[i] = unit;
+        i += 1;
+    }
+    dst[i] = 0;
 }
 
 /// Draw a simple six-armed snowflake into a 32bpp icon.

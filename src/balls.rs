@@ -367,7 +367,7 @@ impl Balls {
             self.active = None;
             return;
         }
-        if dx_cursor.abs() < 0.2 {
+        if dx_cursor.abs() < 0.5 {
             return;
         }
 
@@ -419,10 +419,18 @@ impl Balls {
         let host = tracker.host_for_index(idx);
         let Some(p) = tracker.pile(host) else { return };
 
-        if let Some(pos) = self.list.iter().position(|b| {
-            !b.falling && b.below.is_none() && b.host == host && (b.x - cursor.0).abs() < b.r + 10.0
-        }) {
-            self.active = Some(self.list[pos].id);
+        let mut nearest: Option<(usize, f32)> = None;
+        for (i, b) in self.list.iter().enumerate() {
+            if b.falling || b.below.is_some() || b.host != host {
+                continue;
+            }
+            let d = (b.x - cursor.0).abs();
+            if d < b.r + 10.0 && nearest.map_or(true, |(_, bd)| d < bd) {
+                nearest = Some((i, d));
+            }
+        }
+        if let Some((i, _)) = nearest {
+            self.active = Some(self.list[i].id);
             return;
         }
 
@@ -509,28 +517,28 @@ fn drop_ball(b: &mut Ball, vx: f32) {
 }
 
 fn push_ahead(list: &mut [Ball], ai: usize, old_x: f32, dir: f32, bounds: (f32, f32)) {
+    // Snapshot the candidates once, excluding the pusher itself, so a chain of
+    // pushes can never loop back and make two balls flicker across the cursor.
+    let mut ahead: Vec<usize> = (0..list.len())
+        .filter(|&j| {
+            j != ai
+                && !list[j].falling
+                && list[j].below.is_none()
+                && !list[j].dead
+                && list[j].host == list[ai].host
+                && (list[j].x - old_x) * dir > 0.0
+        })
+        .collect();
+    ahead.sort_by(|&a, &b| {
+        (list[a].x - old_x)
+            .abs()
+            .partial_cmp(&(list[b].x - old_x).abs())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
     let mut pusher = ai;
-    for _ in 0..list.len().min(12) {
-        let (px, pr, ph) = (list[pusher].x, list[pusher].r, list[pusher].host);
-        let mut best: Option<usize> = None;
-        for j in 0..list.len() {
-            if j == pusher {
-                continue;
-            }
-            let o = &list[j];
-            if o.falling || o.below.is_some() || o.host != ph || o.dead {
-                continue;
-            }
-            if (o.x - old_x) * dir <= 0.0 {
-                continue;
-            }
-            if best.map_or(true, |bj| {
-                (list[bj].x - old_x).abs() > (o.x - old_x).abs()
-            }) {
-                best = Some(j);
-            }
-        }
-        let Some(j) = best else { break };
+    for j in ahead {
+        let (px, pr) = (list[pusher].x, list[pusher].r);
         let need = px + dir * (pr + list[j].r);
         if (need - list[j].x) * dir <= 0.0 {
             break;

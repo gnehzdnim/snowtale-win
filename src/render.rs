@@ -593,8 +593,10 @@ impl Surface {
                 plow_timer: 20.0,
                 plow_brush,
                 buddies: vec![
-                    Buddy::new(0, width as f32 * 0.30, height as f32, 1.0),
-                    Buddy::new(1, width as f32 * 0.68, height as f32, -1.0),
+                    Buddy::new(0, width as f32 * 0.22, height as f32, 1.0),
+                    Buddy::new(1, width as f32 * 0.48, height as f32, -1.0),
+                    Buddy::new(2, width as f32 * 0.72, height as f32, 1.0),
+                    Buddy::new(3, width as f32 * 0.90, height as f32, -1.0),
                 ],
                 festive_rng: crate::snow::Rng::new(0xFE57A1),
                 time: 0.0,
@@ -1545,10 +1547,11 @@ impl Surface {
                     m32: b.y - bob,
                 };
                 let _ = self.ctx.SetTransform(&transform);
-                if b.kind == 0 {
-                    self.draw_puppy();
-                } else {
-                    self.draw_penguin();
+                match b.kind {
+                    0 => self.draw_puppy(),
+                    1 => self.draw_penguin(),
+                    2 => self.draw_reindeer(),
+                    _ => self.draw_gingerbread(),
                 }
                 if b.falling {
                     let chute = D2D1_ELLIPSE {
@@ -1673,6 +1676,120 @@ impl Surface {
                     radiusY: 1.6,
                 };
                 let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &foot, &self.carrot_brush);
+            }
+        }
+    }
+
+    fn draw_reindeer(&self) {
+        unsafe {
+            let body = D2D1_ELLIPSE {
+                point: Vector2 { x: 0.0, y: -11.0 },
+                radiusX: 9.0,
+                radiusY: 7.0,
+            };
+            let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &body, &self.trunk_brush);
+            for lx in [-6.0f32, -2.0, 3.0, 6.0] {
+                let _ = ID2D1RenderTarget::DrawLine(
+                    &self.ctx,
+                    Vector2 { x: lx, y: -6.0 },
+                    Vector2 { x: lx, y: 0.0 },
+                    &self.trunk_brush,
+                    1.8,
+                    None,
+                );
+            }
+            let head = D2D1_ELLIPSE {
+                point: Vector2 { x: 6.0, y: -24.0 },
+                radiusX: 6.5,
+                radiusY: 6.0,
+            };
+            let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &head, &self.trunk_brush);
+            let snout = D2D1_ELLIPSE {
+                point: Vector2 { x: 10.0, y: -22.0 },
+                radiusX: 3.6,
+                radiusY: 2.6,
+            };
+            let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &snout, &self.trunk_brush);
+            self.fill_circle(13.0, -22.5, 1.6, &self.red_brush);
+            self.fill_circle(7.0, -26.0, 1.0, &self.ink_brush);
+            for (dx, dy) in [(-2.0f32, -5.0f32), (2.0, -5.0)] {
+                let _ = ID2D1RenderTarget::DrawLine(
+                    &self.ctx,
+                    Vector2 { x: 6.0 + dx, y: -29.0 },
+                    Vector2 {
+                        x: 6.0 + dx * 2.0,
+                        y: -37.0,
+                    },
+                    &self.trunk_brush,
+                    1.5,
+                    None,
+                );
+            }
+            let tail = D2D1_ELLIPSE {
+                point: Vector2 { x: -9.0, y: -14.0 },
+                radiusX: 2.2,
+                radiusY: 2.2,
+            };
+            let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &tail, &self.snow_brush);
+        }
+    }
+
+    fn draw_gingerbread(&self) {
+        unsafe {
+            let body = D2D1_ELLIPSE {
+                point: Vector2 { x: 0.0, y: -13.0 },
+                radiusX: 9.0,
+                radiusY: 10.0,
+            };
+            let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &body, &self.trunk_brush);
+            let head = D2D1_ELLIPSE {
+                point: Vector2 { x: 0.0, y: -27.0 },
+                radiusX: 7.0,
+                radiusY: 6.5,
+            };
+            let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &head, &self.trunk_brush);
+            for (ax, ay) in [(-10.0f32, -16.0f32), (10.0, -16.0)] {
+                let _ = ID2D1RenderTarget::DrawLine(
+                    &self.ctx,
+                    Vector2 { x: 0.0, y: -16.0 },
+                    Vector2 { x: ax, y: ay },
+                    &self.trunk_brush,
+                    4.0,
+                    None,
+                );
+                self.fill_circle(ax, ay, 2.0, &self.snow_brush);
+            }
+            for lx in [-4.0f32, 4.0] {
+                let _ = ID2D1RenderTarget::DrawLine(
+                    &self.ctx,
+                    Vector2 { x: lx, y: -5.0 },
+                    Vector2 { x: lx, y: 0.0 },
+                    &self.trunk_brush,
+                    3.5,
+                    None,
+                );
+            }
+            self.fill_circle(-2.5, -28.5, 1.2, &self.ink_brush);
+            self.fill_circle(2.5, -28.5, 1.2, &self.ink_brush);
+            // Icing smile and buttons.
+            for (bx, by) in [(-3.5f32, -23.5f32), (0.0, -22.0), (3.5, -23.5)] {
+                let e = D2D1_ELLIPSE {
+                    point: Vector2 { x: bx, y: by },
+                    radiusX: 1.0,
+                    radiusY: 1.0,
+                };
+                let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &e, &self.snow_brush);
+            }
+            for (i, (bx, by)) in [(-2.0f32, -13.0f32), (0.0, -9.0), (2.0, -5.0)]
+                .iter()
+                .enumerate()
+            {
+                let brush = match i % 3 {
+                    0 => &self.gift_red_brush,
+                    1 => &self.bulb_brushes[2],
+                    _ => &self.gift_green_brush,
+                };
+                self.fill_circle(*bx, *by, 1.2, brush);
             }
         }
     }

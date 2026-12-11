@@ -109,6 +109,7 @@ struct Buddy {
     walking: bool,
     falling: bool,
     dragging: bool,
+    chute: f32,
     vx: f32,
     vy: f32,
     drag_off: (f32, f32),
@@ -129,6 +130,7 @@ impl Buddy {
             walking: true,
             falling: false,
             dragging: false,
+            chute: 0.0,
             vx: 0.0,
             vy: 0.0,
             drag_off: (0.0, 0.0),
@@ -701,6 +703,7 @@ impl Surface {
             }
             b.dragging = false;
             b.falling = true;
+            b.chute = 0.0;
             b.vx = (b.drag_vel.0 * 0.5).clamp(-500.0, 500.0);
             b.vy = (b.drag_vel.1 * 0.5).clamp(-350.0, 350.0);
             any = true;
@@ -1402,7 +1405,18 @@ impl Surface {
                 continue;
             }
             if b.falling {
-                b.vy += 1500.0 * dt;
+                b.chute += dt;
+                if b.chute > 0.16 {
+                    // Open canopy: slow terminal fall with a gentle sway.
+                    b.vy += 700.0 * dt;
+                    if b.vy > 70.0 {
+                        b.vy = 70.0;
+                    }
+                    let sway = (b.phase + self.time * 1.9).sin() * 26.0;
+                    b.vx += (sway - b.vx) * (dt * 2.5).min(1.0);
+                } else {
+                    b.vy += 1500.0 * dt;
+                }
                 b.x += b.vx * dt;
                 b.y += b.vy * dt;
                 if let Some((_, top)) = self.tracker.surface_at(b.x, b.y - 16.0) {
@@ -1410,6 +1424,7 @@ impl Surface {
                         b.y = top;
                         b.falling = false;
                         b.walking = true;
+                        b.chute = 0.0;
                         b.vx = 0.0;
                         b.vy = 0.0;
                     }
@@ -1418,6 +1433,7 @@ impl Surface {
                     b.y = self.height;
                     b.falling = false;
                     b.walking = true;
+                    b.chute = 0.0;
                 }
                 continue;
             }
@@ -1554,28 +1570,68 @@ impl Surface {
                     _ => self.draw_gingerbread(),
                 }
                 if b.falling {
-                    let chute = D2D1_ELLIPSE {
-                        point: Vector2 { x: 0.0, y: -62.0 },
-                        radiusX: 19.0,
-                        radiusY: 11.0,
+                    // Scalloped red/white canopy that inflates, tilts with the
+                    // wind and hangs from two strings.
+                    let open = (b.chute / 0.16).clamp(0.15, 1.0);
+                    let angle = (b.vx * 0.0015
+                        + (self.time * 1.7 + b.phase).sin() * 0.06)
+                        .clamp(-0.22, 0.22);
+                    let (sn, cs) = angle.sin_cos();
+                    let chute_transform = Matrix3x2 {
+                        m11: cs * sc,
+                        m12: sn * sc,
+                        m21: -sn * sc,
+                        m22: cs * sc,
+                        m31: b.x,
+                        m32: b.y - bob,
                     };
-                    let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &chute, &self.snow_brush);
+                    let _ = self.ctx.SetTransform(&chute_transform);
+
                     let _ = ID2D1RenderTarget::DrawLine(
                         &self.ctx,
-                        Vector2 { x: -11.0, y: -54.0 },
-                        Vector2 { x: 0.0, y: -34.0 },
+                        Vector2 {
+                            x: -13.0 * open,
+                            y: -46.0,
+                        },
+                        Vector2 { x: -4.0, y: -30.0 },
                         &self.ink_brush,
-                        0.9,
+                        0.7,
                         None,
                     );
                     let _ = ID2D1RenderTarget::DrawLine(
                         &self.ctx,
-                        Vector2 { x: 11.0, y: -54.0 },
-                        Vector2 { x: 0.0, y: -34.0 },
+                        Vector2 {
+                            x: 13.0 * open,
+                            y: -46.0,
+                        },
+                        Vector2 { x: 4.0, y: -30.0 },
                         &self.ink_brush,
-                        0.9,
+                        0.7,
                         None,
                     );
+                    for i in 0..5 {
+                        let u = i as f32 / 4.0;
+                        let cx = (-15.0 + 30.0 * u) * open;
+                        let cy =
+                            -47.0 - (std::f32::consts::PI * u).sin() * 5.0 * open;
+                        let r = 6.2 * open;
+                        let brush = if i % 2 == 0 {
+                            &self.snow_brush
+                        } else {
+                            &self.red_brush
+                        };
+                        let canopy = D2D1_ELLIPSE {
+                            point: Vector2 { x: cx, y: cy },
+                            radiusX: r,
+                            radiusY: r * 0.8,
+                        };
+                        let _ = ID2D1RenderTarget::FillEllipse(
+                            &self.ctx,
+                            &canopy,
+                            brush,
+                        );
+                    }
+                    self.fill_circle(0.0, -52.0 * open, 1.8 * open, &self.ribbon_brush);
                 }
             }
             let identity = Matrix3x2::identity();
@@ -1718,7 +1774,7 @@ impl Surface {
                     Vector2 { x: 6.0 + dx, y: -29.0 },
                     Vector2 {
                         x: 6.0 + dx * 2.0,
-                        y: -37.0,
+                        y: -37.0 + dy,
                     },
                     &self.trunk_brush,
                     1.5,

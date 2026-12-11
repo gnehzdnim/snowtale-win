@@ -1,5 +1,12 @@
 # SnowTale for Windows（非官方移植）
 
+[![Windows 10/11 x64](https://img.shields.io/badge/Windows-10%2F11%20x64-0078D6?logo=windows&logoColor=white)](https://github.com/gnehzdnim/snowtale-win/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE-SnowTale.md)
+[![Latest release](https://img.shields.io/github/v/release/gnehzdnim/snowtale-win?label=release)](https://github.com/gnehzdnim/snowtale-win/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/gnehzdnim/snowtale-win/total)](https://github.com/gnehzdnim/snowtale-win/releases)
+
+**下载最新版**：[GitHub Releases](https://github.com/gnehzdnim/snowtale-win/releases/latest)
+
 > **原版是一个 macOS 桌面下雪应用。**
 > SnowTale 由 [Shi Yike 与 SnowTale Contributors](https://github.com/zeyu-snowtale/SnowTale)
 > 开发，运行在 macOS 上，代码以 MIT 协议开源。

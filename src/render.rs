@@ -96,6 +96,49 @@ pub struct Tree {
     x_frac: f32,
     phase: f32,
     scale: f32,
+    impulse: f32,
+}
+
+struct Plow {
+    host: crate::windows::Host,
+    x: f32,
+    dir: f32,
+    speed: f32,
+    wave: f32,
+}
+
+struct Sparkle {
+    x: f32,
+    y: f32,
+    vx: f32,
+    vy: f32,
+    age: f32,
+    life: f32,
+}
+
+struct Meteor {
+    x: f32,
+    y: f32,
+    vx: f32,
+    vy: f32,
+    age: f32,
+    life: f32,
+}
+
+struct Santa {
+    x: f32,
+    y: f32,
+    speed: f32,
+    gift_timer: f32,
+}
+
+struct Gift {
+    x: f32,
+    y: f32,
+    vx: f32,
+    vy: f32,
+    rest: bool,
+    red: bool,
 }
 
 fn make_poly(factory: &ID2D1Factory1, pts: &[Vector2]) -> Result<ID2D1PathGeometry> {
@@ -171,6 +214,18 @@ pub struct Surface {
     gift_green_brush: ID2D1SolidColorBrush,
     ribbon_brush: ID2D1SolidColorBrush,
     star_brush: ID2D1SolidColorBrush,
+    meteor_core_brush: ID2D1SolidColorBrush,
+    meteor_glow_brush: ID2D1SolidColorBrush,
+    meteors: Vec<Meteor>,
+    meteor_timer: f32,
+    santa: Option<Santa>,
+    santa_timer: f32,
+    gifts: Vec<Gift>,
+    sparkles: Vec<Sparkle>,
+    plow: Option<Plow>,
+    plow_timer: f32,
+    plow_brush: ID2D1SolidColorBrush,
+    festive_rng: crate::snow::Rng,
     time: f32,
     pub tracker: WindowTracker,
     balls: Balls,
@@ -397,6 +452,35 @@ impl Surface {
                 },
                 None,
             )?;
+            let meteor_core_brush = ctx.CreateSolidColorBrush(
+                &D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 0.95,
+                    b: 0.75,
+                    a: 1.0,
+                },
+                None,
+            )?;
+            let meteor_glow_brush = ctx.CreateSolidColorBrush(
+                &D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 0.78,
+                    b: 0.28,
+                    a: 0.30,
+                },
+                None,
+            )?;
+
+            let plow_brush = ctx.CreateSolidColorBrush(
+                &D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 0.78,
+                    b: 0.15,
+                    a: 1.0,
+                },
+                None,
+            )?;
+
             let tree_scale = (height as f32 / 1080.0).clamp(1.0, 2.0) * 0.9;
             let trees = if width >= 900 {
                 vec![
@@ -404,11 +488,13 @@ impl Surface {
                         x_frac: 0.16,
                         phase: 0.0,
                         scale: tree_scale,
+                        impulse: 0.0,
                     },
                     Tree {
                         x_frac: 0.84,
                         phase: 1.7,
                         scale: tree_scale,
+                        impulse: 0.0,
                     },
                 ]
             } else {
@@ -416,6 +502,7 @@ impl Surface {
                     x_frac: 0.8,
                     phase: 0.7,
                     scale: tree_scale,
+                    impulse: 0.0,
                 }]
             };
 
@@ -453,6 +540,18 @@ impl Surface {
                 gift_green_brush,
                 ribbon_brush,
                 star_brush,
+                meteor_core_brush,
+                meteor_glow_brush,
+                meteors: Vec::new(),
+                meteor_timer: 4.0,
+                santa: None,
+                santa_timer: 35.0,
+                gifts: Vec::new(),
+                sparkles: Vec::new(),
+                plow: None,
+                plow_timer: 20.0,
+                plow_brush,
+                festive_rng: crate::snow::Rng::new(0xFE57A1),
                 time: 0.0,
                 tracker,
                 balls,
@@ -493,14 +592,83 @@ impl Surface {
         self.balls.is_dragging()
     }
 
-    /// Screen-local ball circles for the hook thread's hit test.
-    pub fn ball_snapshot(&self) -> Vec<(f32, f32, f32)> {
-        self.balls
-            .list
-            .iter()
-            .filter(|b| !b.falling)
-            .map(|b| (b.x, b.y, b.r))
-            .collect()
+    /// Screen-local clickable circles for the hook thread's hit test.
+    pub fn click_targets(&self) -> Vec<(f32, f32, f32)> {
+        let mut out = Vec::new();
+        for b in &self.balls.list {
+            if !b.falling {
+                out.push((b.x, b.y, b.r));
+            }
+        }
+        for g in &self.gifts {
+            out.push((g.x, g.y, 10.0));
+        }
+        for t in &self.trees {
+            let bx = t.x_frac * self.width;
+            let by = self.height - self.tracker.ground().height_at(bx) + 1.0;
+            out.push((bx, by - 45.0 * t.scale, 26.0 * t.scale));
+        }
+        out
+    }
+
+    pub fn claim_gift(&mut self, pos: (f32, f32)) -> bool {
+        let mut found = None;
+        for (i, g) in self.gifts.iter().enumerate() {
+            let dx = pos.0 - g.x;
+            let dy = pos.1 - g.y;
+            if dx * dx + dy * dy <= 12.0 * 12.0 {
+                found = Some(i);
+                break;
+            }
+        }
+        let Some(i) = found else { return false };
+        let gift = self.gifts.remove(i);
+        for k in 0..8 {
+            let ang = k as f32 * std::f32::consts::TAU / 8.0
+                + self.festive_rng.unit() * 0.4;
+            let speed = self.festive_rng.range(40.0, 110.0);
+            self.sparkles.push(Sparkle {
+                x: gift.x,
+                y: gift.y,
+                vx: ang.cos() * speed,
+                vy: ang.sin() * speed - 40.0,
+                age: 0.0,
+                life: self.festive_rng.range(0.5, 0.9),
+            });
+        }
+        true
+    }
+
+    pub fn tap_tree(&mut self, pos: (f32, f32)) -> bool {
+        let mut hit = None;
+        for (i, t) in self.trees.iter().enumerate() {
+            let bx = t.x_frac * self.width;
+            let by = self.height - self.tracker.ground().height_at(bx) + 1.0;
+            let s = t.scale;
+            let dx = (pos.0 - bx).abs();
+            let dy = pos.1 - by;
+            if dx <= 26.0 * s && dy >= -95.0 * s && dy <= 8.0 {
+                hit = Some(i);
+                break;
+            }
+        }
+        let Some(i) = hit else { return false };
+        self.trees[i].impulse = 1.0;
+        let bx = self.trees[i].x_frac * self.width;
+        let by = self.height - self.tracker.ground().height_at(bx) + 1.0
+            - 76.0 * self.trees[i].scale;
+        for k in 0..6 {
+            let ang = k as f32 * std::f32::consts::TAU / 6.0;
+            self.sparkles.push(Sparkle {
+                x: bx + ang.cos() * 6.0,
+                y: by + ang.sin() * 6.0,
+                vx: ang.cos() * 45.0,
+                vy: ang.sin() * 45.0 - 20.0,
+                age: 0.0,
+                life: 0.7,
+            });
+        }
+        true
     }
 
     /// Returns the raw Present HRESULT so the caller can log anomalies
@@ -513,6 +681,7 @@ impl Surface {
         red_debug: bool,
     ) -> Result<i32> {
         self.time += dt;
+        self.step_festive(dt);
         unsafe {
             // Track windows (throttled internally) and integrate snow.
             let poll = self.tracker.poll(
@@ -584,6 +753,11 @@ impl Surface {
                 self.draw_balls()?;
                 self.draw_garlands(cursor_local)?;
                 self.draw_trees()?;
+                self.draw_plow();
+                self.draw_meteors();
+                self.draw_santa();
+                self.draw_gifts();
+                self.draw_sparkles();
 
                 // Snow shaken off by a dragged window.
                 for c in &self.clumps {
@@ -833,7 +1007,8 @@ impl Surface {
                 let base_x = tree.x_frac * self.width;
                 let ground_h = self.tracker.ground().height_at(base_x);
                 let base_y = self.height - ground_h + 1.0;
-                let angle = (self.time * 0.55 + tree.phase).sin() * 0.018;
+                let angle = (self.time * 0.55 + tree.phase).sin() * 0.018
+                    + tree.impulse * (self.time * 14.0).sin() * 0.09;
                 let s = tree.scale;
                 let (sn, cs) = angle.sin_cos();
                 let transform = Matrix3x2 {
@@ -943,6 +1118,499 @@ impl Surface {
                 bottom: cy + size * 0.43,
             };
             let _ = ID2D1RenderTarget::FillRectangle(&self.ctx, &ribbon, &self.ribbon_brush);
+        }
+    }
+
+    fn step_festive(&mut self, dt: f32) {
+        for t in &mut self.trees {
+            t.impulse = (t.impulse - 3.0 * dt).max(0.0);
+        }
+        for s in &mut self.sparkles {
+            s.age += dt;
+            s.x += s.vx * dt;
+            s.y += s.vy * dt;
+            s.vy += 180.0 * dt;
+        }
+        self.sparkles.retain(|s| s.age < s.life);
+
+        // Shooting stars.
+        self.meteor_timer -= dt;
+        if self.meteor_timer <= 0.0 {
+            self.meteor_timer = self.festive_rng.range(6.0, 14.0);
+            if self.meteors.len() < 2 {
+                let x = self.width * self.festive_rng.range(0.35, 0.95);
+                let y = self.height * self.festive_rng.range(0.05, 0.30);
+                let ang = self.festive_rng.range(0.35, 0.65);
+                let speed = self.festive_rng.range(700.0, 1100.0);
+                self.meteors.push(Meteor {
+                    x,
+                    y,
+                    vx: -speed * ang.cos(),
+                    vy: speed * ang.sin(),
+                    age: 0.0,
+                    life: self.festive_rng.range(0.8, 1.3),
+                });
+            }
+        }
+        for m in &mut self.meteors {
+            m.age += dt;
+        }
+        self.meteors.retain(|m| m.age < m.life);
+
+        // Santa's sleigh crosses the sky now and then, dropping gifts.
+        self.santa_timer -= dt;
+        if self.santa.is_none() && self.santa_timer <= 0.0 {
+            self.santa_timer = self.festive_rng.range(55.0, 110.0);
+            self.santa = Some(Santa {
+                x: -130.0,
+                y: self.height * self.festive_rng.range(0.10, 0.22),
+                speed: self.festive_rng.range(170.0, 240.0),
+                gift_timer: 1.6,
+            });
+        }
+        let mut drop_at: Option<(f32, f32, bool)> = None;
+        if let Some(s) = &mut self.santa {
+            s.x += s.speed * dt;
+            s.gift_timer -= dt;
+            if s.gift_timer <= 0.0 {
+                s.gift_timer = self.festive_rng.range(1.8, 3.4);
+                drop_at = Some((
+                    s.x - 16.0,
+                    s.y + 8.0,
+                    self.festive_rng.unit() < 0.5,
+                ));
+            }
+            if s.x > self.width + 140.0 {
+                self.santa = None;
+            }
+        }
+        if let Some((x, y, red)) = drop_at {
+            self.gifts.push(Gift {
+                x,
+                y,
+                vx: self.festive_rng.range(-25.0, 25.0),
+                vy: self.festive_rng.range(40.0, 90.0),
+                rest: false,
+                red,
+            });
+        }
+
+        for g in &mut self.gifts {
+            if g.rest {
+                continue;
+            }
+            g.vy += 900.0 * dt;
+            g.x += g.vx * dt;
+            g.y += g.vy * dt;
+            if let Some((_, top)) = self.tracker.surface_at(g.x, g.y) {
+                if g.y + 4.0 >= top {
+                    g.y = top - 4.0;
+                    g.rest = true;
+                }
+            }
+        }
+        self.gifts.retain(|g| g.y < self.height + 40.0);
+        while self.gifts.len() > 24 {
+            self.gifts.remove(0);
+        }
+
+        // Automatic snowplow on the snowiest window.
+        self.plow_timer -= dt;
+        if self.plow.is_none() && self.plow_timer <= 0.0 {
+            self.plow_timer = self.festive_rng.range(35.0, 70.0);
+            let mut best: Option<(usize, f32)> = None;
+            for (i, w) in self.tracker.windows.iter().enumerate() {
+                let Some(p) = &w.pile else { continue };
+                if p.width < 260.0 {
+                    continue;
+                }
+                let mass: f32 = p.heights.iter().sum();
+                if mass < 40.0 {
+                    continue;
+                }
+                if best.map_or(true, |(_, m)| mass > m) {
+                    best = Some((i, mass));
+                }
+            }
+            if let Some((i, _)) = best {
+                let w = &self.tracker.windows[i];
+                let dir = if self.festive_rng.unit() < 0.5 {
+                    1.0
+                } else {
+                    -1.0
+                };
+                let x = if dir > 0.0 {
+                    w.rect.left as f32 - 46.0
+                } else {
+                    w.rect.right as f32 + 46.0
+                };
+                self.plow = Some(Plow {
+                    host: crate::windows::Host::Window(w.hwnd.0 as isize),
+                    x,
+                    dir,
+                    speed: self.festive_rng.range(130.0, 210.0),
+                    wave: 0.0,
+                });
+            }
+        }
+
+        let mut despawn = false;
+        if let Some(p) = &mut self.plow {
+            let pile_info = self
+                .tracker
+                .pile(p.host)
+                .map(|q| (q.min_x, q.min_x + q.width));
+            match pile_info {
+                Some((left, right)) => {
+                    p.x += p.dir * p.speed * dt;
+                    let blade_x = p.x + p.dir * 18.0;
+                    let got =
+                        self.tracker
+                            .consume(p.host, blade_x - 14.0, blade_x + 14.0, 0.85);
+                    p.wave = (p.wave + got * 0.35).min(16.0);
+                    p.wave = (p.wave - dt * 1.2).max(0.0);
+                    if (p.dir > 0.0 && p.x > right + 60.0)
+                        || (p.dir < 0.0 && p.x < left - 60.0)
+                    {
+                        despawn = true;
+                    }
+                }
+                None => despawn = true,
+            }
+        }
+        if despawn {
+            self.plow = None;
+        }
+    }
+
+    fn draw_plow(&self) {
+        let Some(p) = &self.plow else { return };
+        let Some(pile) = self.tracker.pile(p.host) else {
+            return;
+        };
+        let base_y = pile.top_y - 2.0;
+        let sc = (self.height / 1080.0).clamp(0.8, 2.0) * 1.1;
+        let transform = Matrix3x2 {
+            m11: p.dir * sc,
+            m12: 0.0,
+            m21: 0.0,
+            m22: sc,
+            m31: p.x,
+            m32: base_y,
+        };
+        unsafe {
+            let _ = self.ctx.SetTransform(&transform);
+
+            let wave = D2D1_ELLIPSE {
+                point: Vector2 { x: 20.0, y: 0.0 },
+                radiusX: 13.0,
+                radiusY: (p.wave * 0.45).max(2.5),
+            };
+            let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &wave, &self.snow_brush);
+
+            let blade = D2D_RECT_F {
+                left: 14.0,
+                top: -13.0,
+                right: 18.0,
+                bottom: -1.0,
+            };
+            let _ = ID2D1RenderTarget::FillRectangle(&self.ctx, &blade, &self.ink_brush);
+            let body = D2D_RECT_F {
+                left: -16.0,
+                top: -10.0,
+                right: 14.0,
+                bottom: -2.0,
+            };
+            let _ = ID2D1RenderTarget::FillRectangle(&self.ctx, &body, &self.plow_brush);
+            let cab = D2D_RECT_F {
+                left: -12.0,
+                top: -17.0,
+                right: -2.0,
+                bottom: -10.0,
+            };
+            let _ = ID2D1RenderTarget::FillRectangle(&self.ctx, &cab, &self.snow_brush);
+            for wx in [-10.0f32, 4.0] {
+                let wheel = D2D1_ELLIPSE {
+                    point: Vector2 { x: wx, y: -1.0 },
+                    radiusX: 3.2,
+                    radiusY: 3.2,
+                };
+                let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &wheel, &self.ink_brush);
+            }
+            let beacon = D2D1_ELLIPSE {
+                point: Vector2 { x: -7.0, y: -19.0 },
+                radiusX: 2.0,
+                radiusY: 2.0,
+            };
+            let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &beacon, &self.star_brush);
+
+            let identity = Matrix3x2::identity();
+            let _ = self.ctx.SetTransform(&identity);
+        }
+    }
+
+    fn draw_meteors(&self) {
+        unsafe {
+            for m in &self.meteors {
+                let t = (m.age / m.life).clamp(0.0, 1.0);
+                let fade = (1.0 - t) * (t * 6.0).min(1.0);
+                if fade <= 0.01 {
+                    continue;
+                }
+                let head = Vector2 {
+                    x: m.x + m.vx * m.age,
+                    y: m.y + m.vy * m.age,
+                };
+                let tail = Vector2 {
+                    x: head.x - m.vx * 0.14,
+                    y: head.y - m.vy * 0.14,
+                };
+                self.meteor_glow_brush.SetOpacity(0.35 * fade);
+                let _ = ID2D1RenderTarget::DrawLine(
+                    &self.ctx,
+                    tail,
+                    head,
+                    &self.meteor_glow_brush,
+                    5.0,
+                    None,
+                );
+                self.meteor_core_brush.SetOpacity(0.95 * fade);
+                let _ = ID2D1RenderTarget::DrawLine(
+                    &self.ctx,
+                    tail,
+                    head,
+                    &self.meteor_core_brush,
+                    1.6,
+                    None,
+                );
+            }
+        }
+    }
+
+    fn draw_santa(&self) {
+        let Some(s) = &self.santa else { return };
+        let sc = (self.height / 1080.0).clamp(0.8, 2.0) * 1.4;
+        let x = s.x;
+        let y = s.y;
+        unsafe {
+            let glow = D2D1_ELLIPSE {
+                point: Vector2 {
+                    x: x - 10.0 * sc,
+                    y,
+                },
+                radiusX: 34.0 * sc,
+                radiusY: 20.0 * sc,
+            };
+            self.glow_brushes[1].SetOpacity(0.16);
+            let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &glow, &self.glow_brushes[1]);
+            self.glow_brushes[1].SetOpacity(0.22);
+
+            // Two reindeer.
+            for i in 0..2 {
+                let rx = x + (38.0 + i as f32 * 24.0) * sc;
+                let body = D2D1_ELLIPSE {
+                    point: Vector2 {
+                        x: rx,
+                        y: y + 3.0 * sc,
+                    },
+                    radiusX: 8.0 * sc,
+                    radiusY: 5.0 * sc,
+                };
+                let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &body, &self.trunk_brush);
+                for k in -1..=1 {
+                    let lx = rx + k as f32 * 4.0 * sc;
+                    let _ = ID2D1RenderTarget::DrawLine(
+                        &self.ctx,
+                        Vector2 {
+                            x: lx,
+                            y: y + 6.0 * sc,
+                        },
+                        Vector2 {
+                            x: lx,
+                            y: y + 13.0 * sc,
+                        },
+                        &self.trunk_brush,
+                        1.2 * sc,
+                        None,
+                    );
+                }
+                let _ = ID2D1RenderTarget::DrawLine(
+                    &self.ctx,
+                    Vector2 {
+                        x: rx,
+                        y: y - 1.0 * sc,
+                    },
+                    Vector2 {
+                        x: rx - 3.0 * sc,
+                        y: y - 8.0 * sc,
+                    },
+                    &self.trunk_brush,
+                    1.0 * sc,
+                    None,
+                );
+                let _ = ID2D1RenderTarget::DrawLine(
+                    &self.ctx,
+                    Vector2 {
+                        x: rx,
+                        y: y - 1.0 * sc,
+                    },
+                    Vector2 {
+                        x: rx + 3.0 * sc,
+                        y: y - 8.0 * sc,
+                    },
+                    &self.trunk_brush,
+                    1.0 * sc,
+                    None,
+                );
+            }
+
+            let _ = ID2D1RenderTarget::DrawLine(
+                &self.ctx,
+                Vector2 {
+                    x: x + 4.0 * sc,
+                    y: y - 1.0 * sc,
+                },
+                Vector2 {
+                    x: x + 38.0 * sc,
+                    y: y + 2.0 * sc,
+                },
+                &self.ink_brush,
+                0.8 * sc,
+                None,
+            );
+
+            let body = D2D_RECT_F {
+                left: x - 30.0 * sc,
+                top: y - 8.0 * sc,
+                right: x + 8.0 * sc,
+                bottom: y + 6.0 * sc,
+            };
+            let _ = ID2D1RenderTarget::FillRectangle(&self.ctx, &body, &self.red_brush);
+            let front = D2D1_ELLIPSE {
+                point: Vector2 {
+                    x: x + 8.0 * sc,
+                    y: y + 1.0 * sc,
+                },
+                radiusX: 6.0 * sc,
+                radiusY: 7.0 * sc,
+            };
+            let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &front, &self.red_brush);
+            let trim = D2D_RECT_F {
+                left: x - 30.0 * sc,
+                top: y + 3.0 * sc,
+                right: x + 12.0 * sc,
+                bottom: y + 5.0 * sc,
+            };
+            let _ = ID2D1RenderTarget::FillRectangle(&self.ctx, &trim, &self.star_brush);
+            let _ = ID2D1RenderTarget::DrawLine(
+                &self.ctx,
+                Vector2 {
+                    x: x - 32.0 * sc,
+                    y: y + 11.0 * sc,
+                },
+                Vector2 {
+                    x: x + 14.0 * sc,
+                    y: y + 11.0 * sc,
+                },
+                &self.ink_brush,
+                1.6 * sc,
+                None,
+            );
+
+            // Santa: red hat, white pom and face.
+            let hat_x = x - 16.0 * sc;
+            let hat_y = y - 9.0 * sc;
+            let _ = ID2D1RenderTarget::DrawLine(
+                &self.ctx,
+                Vector2 {
+                    x: hat_x - 4.0 * sc,
+                    y: hat_y,
+                },
+                Vector2 {
+                    x: hat_x,
+                    y: hat_y - 9.0 * sc,
+                },
+                &self.red_brush,
+                2.5 * sc,
+                None,
+            );
+            let pom = D2D1_ELLIPSE {
+                point: Vector2 {
+                    x: hat_x,
+                    y: hat_y - 9.0 * sc,
+                },
+                radiusX: 2.2 * sc,
+                radiusY: 2.2 * sc,
+            };
+            let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &pom, &self.snow_brush);
+            let head = D2D1_ELLIPSE {
+                point: Vector2 {
+                    x: hat_x,
+                    y: hat_y + 2.0 * sc,
+                },
+                radiusX: 3.0 * sc,
+                radiusY: 3.0 * sc,
+            };
+            let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &head, &self.snow_brush);
+
+            // Sparkle trail behind the sleigh.
+            for i in 0..3 {
+                let sx = x - (45.0 + i as f32 * 14.0) * sc;
+                let sy = y + 5.0 * sc + (self.time * 3.0 + i as f32).sin() * 3.0 * sc;
+                let dot = D2D1_ELLIPSE {
+                    point: Vector2 { x: sx, y: sy },
+                    radiusX: 1.6 * sc,
+                    radiusY: 1.6 * sc,
+                };
+                self.glow_brushes[1].SetOpacity(0.5 - i as f32 * 0.12);
+                let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &dot, &self.glow_brushes[1]);
+            }
+            self.glow_brushes[1].SetOpacity(0.22);
+        }
+    }
+
+    fn draw_gifts(&self) {
+        let sc = (self.height / 1080.0).clamp(0.8, 2.0);
+        unsafe {
+            for g in &self.gifts {
+                let w = 7.0 * sc;
+                let h = 6.0 * sc;
+                let rect = D2D_RECT_F {
+                    left: g.x - w * 0.5,
+                    top: g.y - h * 0.5,
+                    right: g.x + w * 0.5,
+                    bottom: g.y + h * 0.5,
+                };
+                let brush = if g.red {
+                    &self.gift_red_brush
+                } else {
+                    &self.gift_green_brush
+                };
+                let _ = ID2D1RenderTarget::FillRectangle(&self.ctx, &rect, brush);
+                let ribbon = D2D_RECT_F {
+                    left: g.x - 0.9 * sc,
+                    top: rect.top,
+                    right: g.x + 0.9 * sc,
+                    bottom: rect.bottom,
+                };
+                let _ = ID2D1RenderTarget::FillRectangle(&self.ctx, &ribbon, &self.ribbon_brush);
+            }
+        }
+    }
+
+    fn draw_sparkles(&self) {
+        unsafe {
+            for s in &self.sparkles {
+                let alpha = (1.0 - s.age / s.life).clamp(0.0, 1.0);
+                let e = D2D1_ELLIPSE {
+                    point: Vector2 { x: s.x, y: s.y },
+                    radiusX: 1.5,
+                    radiusY: 1.5,
+                };
+                self.star_brush.SetOpacity(alpha);
+                let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &e, &self.star_brush);
+            }
+            self.star_brush.SetOpacity(1.0);
         }
     }
 

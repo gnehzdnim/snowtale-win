@@ -484,9 +484,16 @@ impl App {
                 && local.1 >= -4.0
                 && local.0 <= s.width + 4.0
                 && local.1 <= s.height + 4.0
-                && s.grab_ball(local)
             {
-                return true;
+                if s.grab_ball(local) {
+                    return true;
+                }
+                if s.claim_gift(local) {
+                    return true;
+                }
+                if s.tap_tree(local) {
+                    return true;
+                }
             }
         }
         false
@@ -552,7 +559,7 @@ impl App {
         let mut balls = Vec::new();
         if self.visible {
             for s in &self.surfaces {
-                for (x, y, r) in s.ball_snapshot() {
+                for (x, y, r) in s.click_targets() {
                     balls.push((x + s.rect.left as f32, y + s.rect.top as f32, r));
                 }
             }

@@ -20,14 +20,22 @@ pub const TRAY_CALLBACK: u32 = WM_APP + 1;
 pub struct Tray {
     hwnd: windows::Win32::Foundation::HWND,
     icon: HICON,
+    owned: bool,
     added: bool,
 }
 
 impl Tray {
-    pub fn new(hwnd: windows::Win32::Foundation::HWND) -> Self {
-        let icon = match unsafe { make_snowflake_icon(32) } {
-            Ok(icon) => icon,
-            Err(_) => unsafe { LoadIconW(None, IDI_APPLICATION).unwrap_or_default() },
+    pub fn new(hwnd: windows::Win32::Foundation::HWND, resource_icon: HICON) -> Self {
+        let (icon, owned) = if resource_icon.0.is_null() {
+            match unsafe { make_snowflake_icon(32) } {
+                Ok(icon) => (icon, true),
+                Err(_) => (
+                    unsafe { LoadIconW(None, IDI_APPLICATION).unwrap_or_default() },
+                    false,
+                ),
+            }
+        } else {
+            (resource_icon, false)
         };
         let mut data = NOTIFYICONDATAW::default();
         data.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
@@ -44,6 +52,7 @@ impl Tray {
         Self {
             hwnd,
             icon,
+            owned,
             added,
         }
     }
@@ -65,8 +74,10 @@ impl Tray {
 impl Drop for Tray {
     fn drop(&mut self) {
         self.remove();
-        unsafe {
-            let _ = DestroyIcon(self.icon);
+        if self.owned {
+            unsafe {
+                let _ = DestroyIcon(self.icon);
+            }
         }
     }
 }

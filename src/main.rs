@@ -35,7 +35,8 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetSystemMetrics, LoadCursorW, MessageBoxW, PeekMessageW,
+    DispatchMessageW, GetCursorPos, GetSystemMetrics, LoadCursorW, LoadIconW, MessageBoxW,
+    PeekMessageW,
     PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
     SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
     HWND_TOPMOST, IDC_ARROW, MB_ICONERROR, MB_OK, MF_SEPARATOR, MF_STRING,
@@ -154,10 +155,17 @@ impl App {
             let hinstance = windows::Win32::System::LibraryLoader::GetModuleHandleW(None::<&PCWSTR>)?
                 .into();
 
+            // Icon embedded from app.rc (resource id 1).
+            let app_icon = LoadIconW(Some(hinstance), PCWSTR(1 as *const u16)).unwrap_or_default();
+            if app_icon.0.is_null() {
+                log.line("warning: embedded app icon (resource 1) not found");
+            }
+
             let wc = WNDCLASSW {
                 style: CS_HREDRAW | CS_VREDRAW,
                 lpfnWndProc: Some(wndproc),
                 hInstance: hinstance,
+                hIcon: app_icon,
                 hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
                 lpszClassName: CLASS_NAME,
                 ..Default::default()
@@ -289,7 +297,7 @@ impl App {
                 log.line(&format!("RegisterHotKey failed: {e:?}"));
             }
 
-            let tray = tray::Tray::new(surfaces[0].hwnd);
+            let tray = tray::Tray::new(surfaces[0].hwnd, app_icon);
             let timer = CreateWaitableTimerExW(
                 None,
                 PCWSTR::null(),

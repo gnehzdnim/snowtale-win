@@ -43,6 +43,8 @@ pub struct Flake {
     sway: f32,
     sway_freq: f32,
     layer: u8,
+    /// Cell in the 4x4 snowflake sprite sheet.
+    pub sprite: u8,
 }
 
 pub struct SnowField {
@@ -136,6 +138,7 @@ impl SnowField {
             sway,
             sway_freq,
             layer,
+            sprite: (rng.unit() * 16.0) as u8 & 15,
         }
     }
 

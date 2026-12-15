@@ -49,7 +49,14 @@ use crate::snow::SnowField;
 use crate::windows::{Clump, Host, Pile, TrackedWindow, WindowTracker, COL_W};
 use windows_numerics::{Matrix3x2, Vector2};
 use windows::Win32::Foundation::POINT;
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+/// 4x4 sprite sheet of ice-crystal snowflakes (128 px cells, straight alpha).
+const SNOWFLAKE_SHEET_PNG: &[u8] = include_bytes!("../assets/snowflakes.png");
+const FLAKE_SHEET_CELL: f32 = 128.0;
+/// Santa in his sleigh with two reindeer, flying right.
+const SANTA_PNG: &[u8] = include_bytes!("../assets/santa.png");
 
 /// Device-level resources shared by all monitors.
 pub struct Gfx {
@@ -61,6 +68,7 @@ pub struct Gfx {
 impl Gfx {
     pub fn new() -> Result<Self> {
         unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             let mut d3d = None;
             D3D11CreateDevice(
                 None::<&IDXGIAdapter>,
@@ -290,7 +298,8 @@ pub struct Surface {
     swapchain: IDXGISwapChain1,
     ctx: ID2D1DeviceContext,
     _target: ID2D1Bitmap1,
-    sprite: ID2D1Bitmap1,
+    flake_sheet: ID2D1Bitmap1,
+    santa_sprite: ID2D1Bitmap1,
     text_format: IDWriteTextFormat,
     text_brush: ID2D1SolidColorBrush,
     shadow_brush: ID2D1SolidColorBrush,
@@ -399,7 +408,8 @@ impl Surface {
             ctx.SetTarget(&target);
 
             // --- Remaining D2D/DWrite resources (after the target is bound) ---
-            let sprite = make_sprite(&ctx)?;
+            let flake_sheet = load_png_bitmap(&ctx, SNOWFLAKE_SHEET_PNG)?;
+            let santa_sprite = load_png_bitmap(&ctx, SANTA_PNG)?;
 
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let text_format = dwrite.CreateTextFormat(
@@ -617,7 +627,8 @@ impl Surface {
                 swapchain,
                 ctx,
                 _target: target,
-                sprite,
+                flake_sheet,
+                santa_sprite,
                 text_format,
                 text_brush,
                 shadow_brush,
@@ -993,12 +1004,20 @@ impl Surface {
                         right: f.x + r,
                         bottom: f.y + r,
                     };
+                    let col = (f.sprite & 3) as f32;
+                    let row = (f.sprite >> 2) as f32;
+                    let src = D2D_RECT_F {
+                        left: col * FLAKE_SHEET_CELL,
+                        top: row * FLAKE_SHEET_CELL,
+                        right: (col + 1.0) * FLAKE_SHEET_CELL,
+                        bottom: (row + 1.0) * FLAKE_SHEET_CELL,
+                    };
                     self.ctx.DrawBitmap(
-                        &self.sprite,
+                        &self.flake_sheet,
                         Some(&dst),
                         f.opacity,
                         D2D1_INTERPOLATION_MODE_LINEAR,
-                        None,
+                        Some(&src),
                         None,
                     );
                 }
@@ -1986,166 +2005,6 @@ impl Surface {
         let x = s.x;
         let y = s.y;
         unsafe {
-            let glow = D2D1_ELLIPSE {
-                point: Vector2 {
-                    x: x - 10.0 * sc,
-                    y,
-                },
-                radiusX: 34.0 * sc,
-                radiusY: 20.0 * sc,
-            };
-            self.glow_brushes[1].SetOpacity(0.16);
-            let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &glow, &self.glow_brushes[1]);
-            self.glow_brushes[1].SetOpacity(0.22);
-
-            // Two reindeer.
-            for i in 0..2 {
-                let rx = x + (38.0 + i as f32 * 24.0) * sc;
-                let body = D2D1_ELLIPSE {
-                    point: Vector2 {
-                        x: rx,
-                        y: y + 3.0 * sc,
-                    },
-                    radiusX: 8.0 * sc,
-                    radiusY: 5.0 * sc,
-                };
-                let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &body, &self.trunk_brush);
-                for k in -1..=1 {
-                    let lx = rx + k as f32 * 4.0 * sc;
-                    let _ = ID2D1RenderTarget::DrawLine(
-                        &self.ctx,
-                        Vector2 {
-                            x: lx,
-                            y: y + 6.0 * sc,
-                        },
-                        Vector2 {
-                            x: lx,
-                            y: y + 13.0 * sc,
-                        },
-                        &self.trunk_brush,
-                        1.2 * sc,
-                        None,
-                    );
-                }
-                let _ = ID2D1RenderTarget::DrawLine(
-                    &self.ctx,
-                    Vector2 {
-                        x: rx,
-                        y: y - 1.0 * sc,
-                    },
-                    Vector2 {
-                        x: rx - 3.0 * sc,
-                        y: y - 8.0 * sc,
-                    },
-                    &self.trunk_brush,
-                    1.0 * sc,
-                    None,
-                );
-                let _ = ID2D1RenderTarget::DrawLine(
-                    &self.ctx,
-                    Vector2 {
-                        x: rx,
-                        y: y - 1.0 * sc,
-                    },
-                    Vector2 {
-                        x: rx + 3.0 * sc,
-                        y: y - 8.0 * sc,
-                    },
-                    &self.trunk_brush,
-                    1.0 * sc,
-                    None,
-                );
-            }
-
-            let _ = ID2D1RenderTarget::DrawLine(
-                &self.ctx,
-                Vector2 {
-                    x: x + 4.0 * sc,
-                    y: y - 1.0 * sc,
-                },
-                Vector2 {
-                    x: x + 38.0 * sc,
-                    y: y + 2.0 * sc,
-                },
-                &self.ink_brush,
-                0.8 * sc,
-                None,
-            );
-
-            let body = D2D_RECT_F {
-                left: x - 30.0 * sc,
-                top: y - 8.0 * sc,
-                right: x + 8.0 * sc,
-                bottom: y + 6.0 * sc,
-            };
-            let _ = ID2D1RenderTarget::FillRectangle(&self.ctx, &body, &self.red_brush);
-            let front = D2D1_ELLIPSE {
-                point: Vector2 {
-                    x: x + 8.0 * sc,
-                    y: y + 1.0 * sc,
-                },
-                radiusX: 6.0 * sc,
-                radiusY: 7.0 * sc,
-            };
-            let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &front, &self.red_brush);
-            let trim = D2D_RECT_F {
-                left: x - 30.0 * sc,
-                top: y + 3.0 * sc,
-                right: x + 12.0 * sc,
-                bottom: y + 5.0 * sc,
-            };
-            let _ = ID2D1RenderTarget::FillRectangle(&self.ctx, &trim, &self.star_brush);
-            let _ = ID2D1RenderTarget::DrawLine(
-                &self.ctx,
-                Vector2 {
-                    x: x - 32.0 * sc,
-                    y: y + 11.0 * sc,
-                },
-                Vector2 {
-                    x: x + 14.0 * sc,
-                    y: y + 11.0 * sc,
-                },
-                &self.ink_brush,
-                1.6 * sc,
-                None,
-            );
-
-            // Santa: red hat, white pom and face.
-            let hat_x = x - 16.0 * sc;
-            let hat_y = y - 9.0 * sc;
-            let _ = ID2D1RenderTarget::DrawLine(
-                &self.ctx,
-                Vector2 {
-                    x: hat_x - 4.0 * sc,
-                    y: hat_y,
-                },
-                Vector2 {
-                    x: hat_x,
-                    y: hat_y - 9.0 * sc,
-                },
-                &self.red_brush,
-                2.5 * sc,
-                None,
-            );
-            let pom = D2D1_ELLIPSE {
-                point: Vector2 {
-                    x: hat_x,
-                    y: hat_y - 9.0 * sc,
-                },
-                radiusX: 2.2 * sc,
-                radiusY: 2.2 * sc,
-            };
-            let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &pom, &self.snow_brush);
-            let head = D2D1_ELLIPSE {
-                point: Vector2 {
-                    x: hat_x,
-                    y: hat_y + 2.0 * sc,
-                },
-                radiusX: 3.0 * sc,
-                radiusY: 3.0 * sc,
-            };
-            let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &head, &self.snow_brush);
-
             // Sparkle trail behind the sleigh.
             for i in 0..3 {
                 let sx = x - (45.0 + i as f32 * 14.0) * sc;
@@ -2159,6 +2018,42 @@ impl Surface {
                 let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &dot, &self.glow_brushes[1]);
             }
             self.glow_brushes[1].SetOpacity(0.22);
+
+            let size = self.santa_sprite.GetSize();
+            let w = 150.0 * sc;
+            let h = w * size.height / size.width;
+            // `x` is the sleigh body; most of the sprite is the reindeer
+            // trailing off to the right. A little bob and tilt sells the
+            // flight without needing extra frames.
+            let left = x - w * 0.27;
+            let top = y - h * 0.52;
+            let bob = (self.time * 2.4).sin() * 2.0 * sc;
+            let angle = (self.time * 1.7).sin() * 0.025;
+            let (sn, cs) = angle.sin_cos();
+            let transform = Matrix3x2 {
+                m11: cs,
+                m12: sn,
+                m21: -sn,
+                m22: cs,
+                m31: left + w * 0.5,
+                m32: top + h * 0.5 + bob,
+            };
+            let _ = self.ctx.SetTransform(&transform);
+            let local = D2D_RECT_F {
+                left: -w * 0.5,
+                top: -h * 0.5,
+                right: w * 0.5,
+                bottom: h * 0.5,
+            };
+            self.ctx.DrawBitmap(
+                &self.santa_sprite,
+                Some(&local),
+                1.0,
+                D2D1_INTERPOLATION_MODE_LINEAR,
+                None,
+                None,
+            );
+            let _ = self.ctx.SetTransform(&Matrix3x2::identity());
         }
     }
 
@@ -2360,52 +2255,45 @@ fn update_clumps(
     clumps.retain(|c| c.alive);
 }
 
-/// Pre-render a soft white dot (premultiplied BGRA) used for every flake.
-fn make_sprite(ctx: &ID2D1DeviceContext) -> Result<ID2D1Bitmap1> {
-    const S: usize = 64;
-    let mut pixels = vec![0u8; S * S * 4];
-    let c = (S as f32 - 1.0) * 0.5;
-    let max_r = S as f32 * 0.5;
-    for y in 0..S {
-        for x in 0..S {
-            let dx = x as f32 - c;
-            let dy = y as f32 - c;
-            let r = (dx * dx + dy * dy).sqrt() / max_r;
-            if r >= 1.0 {
-                continue;
-            }
-            // Smooth falloff, fully opaque in the core.
-            let t = ((1.0 - r) / 0.55).min(1.0);
-            let a = t * t * (3.0 - 2.0 * t);
-            let v = (a * 255.0) as u8;
-            let i = (y * S + x) * 4;
-            pixels[i] = v; // B
-            pixels[i + 1] = v; // G
-            pixels[i + 2] = v; // R
-            pixels[i + 3] = v; // A (premultiplied white)
-        }
-    }
-
-    let props = D2D1_BITMAP_PROPERTIES1 {
-        pixelFormat: D2D1_PIXEL_FORMAT {
-            format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-        },
-        dpiX: 96.0,
-        dpiY: 96.0,
-        bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
-        colorContext: ManuallyDrop::new(None),
+/// Decode an embedded PNG through WIC into a premultiplied D2D bitmap.
+fn load_png_bitmap(ctx: &ID2D1DeviceContext, png: &[u8]) -> Result<ID2D1Bitmap1> {
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
+        IWICPalette, WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom,
+        WICDecodeMetadataCacheOnLoad,
     };
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
     unsafe {
-        ctx.CreateBitmap(
-            D2D_SIZE_U {
-                width: S as u32,
-                height: S as u32,
+        let factory: IWICImagingFactory = CoCreateInstance(
+            &CLSID_WICImagingFactory,
+            None::<&IUnknown>,
+            CLSCTX_INPROC_SERVER,
+        )?;
+        let stream = factory.CreateStream()?;
+        stream.InitializeFromMemory(png)?;
+        let decoder =
+            factory.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnLoad)?;
+        let frame = decoder.GetFrame(0)?;
+        let converter = factory.CreateFormatConverter()?;
+        converter.Initialize(
+            &frame,
+            &GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapDitherTypeNone,
+            None::<&IWICPalette>,
+            0.0,
+            WICBitmapPaletteTypeCustom,
+        )?;
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
             },
-            Some(pixels.as_ptr() as *const _),
-            (S * 4) as u32,
-            &props,
-        )
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+            colorContext: ManuallyDrop::new(None),
+        };
+        ctx.CreateBitmapFromWicBitmap(&converter, Some(&props))
     }
 }
 

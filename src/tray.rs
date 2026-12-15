@@ -17,7 +17,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 pub const TRAY_CALLBACK: u32 = WM_APP + 1;
-pub const TIP: &str = "SnowTale — 暂停/继续、退出";
+
+fn tip_text() -> String {
+    format!("SnowTale v{} — 暂停/继续、退出", env!("SNOWTALE_VERSION"))
+}
 
 pub struct Tray {
     hwnd: windows::Win32::Foundation::HWND,
@@ -46,7 +49,7 @@ impl Tray {
         data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         data.uCallbackMessage = TRAY_CALLBACK;
         data.hIcon = icon;
-        copy_wide(&mut data.szTip, TIP);
+        copy_wide(&mut data.szTip, &tip_text());
         let added = unsafe { Shell_NotifyIconW(NIM_ADD, &data).as_bool() };
         Self {
             hwnd,
@@ -70,7 +73,7 @@ impl Tray {
     }
 
     pub fn reset_tip(&self) {
-        self.set_tip(TIP);
+        self.set_tip(&tip_text());
     }
 
     /// Show a balloon notification from the tray icon.

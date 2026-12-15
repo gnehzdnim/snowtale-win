@@ -185,7 +185,9 @@ in `src/bin/dcomptest.rs` for isolation.
 1. Set `Cargo.toml` `version`, commit, and tag `vX.Y.Z`.
 2. Build with `build.bat` (or `cargo build --release --bin snowtale-win`).
 3. Create a GitHub Release that is **not** a draft or prerelease, with asset name
-   `SnowTale-Windows-vX.Y.Z-x64.exe` (the updater selects the `-x64.exe` asset).
+   `SnowTale-Windows-x64.exe` (stable, unversioned; the updater also still accepts
+   the older `SnowTale-Windows-vX.Y.Z-x64.exe` name). Updating a copy whose file
+   name is the old versioned pattern migrates it to the stable name once.
 4. Confirm the release asset API exposes a `digest`, or upload a `SHA256SUMS` asset; without
    either, clients fall back to opening the release page instead of auto-installing.
 5. Verify a Debug copy can check → download → verify → replace → restart against the local

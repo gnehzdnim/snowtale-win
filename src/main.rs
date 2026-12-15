@@ -11,6 +11,8 @@
 use snowtale_win::render::{Gfx, Surface};
 use snowtale_win::{log, single_instance, stats, tray, update};
 
+mod update_progress;
+
 use std::cell::RefCell;
 use std::ffi::OsString;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -42,7 +44,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
     SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
     HWND_TOPMOST, IDC_ARROW, IDNO, IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION,
-    MB_OK, MB_YESNO, MB_YESNOCANCEL, MESSAGEBOX_STYLE, MF_SEPARATOR, MF_STRING,
+    MB_OK, MB_YESNO, MB_YESNOCANCEL, MESSAGEBOX_STYLE, MF_GRAYED, MF_SEPARATOR, MF_STRING,
     MONITORINFOF_PRIMARY, MSG, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNA, SW_SHOWNORMAL, TPM_NONOTIFY, TPM_RETURNCMD,
     TPM_RIGHTBUTTON,
@@ -176,10 +178,13 @@ struct App {
     update_page_url: Option<String>,
     update_busy: bool,
     update_progress: Option<u32>,
+    update_version: Option<String>,
+    update_ui: Option<update_progress::ProgressWindow>,
     next_update_check: Option<Instant>,
     update_api: Option<String>,
     update_auto_yes: bool,
     after_update: bool,
+    after_update_notified: bool,
     cleanup_done: bool,
     original_args: Vec<OsString>,
 }
@@ -496,6 +501,8 @@ impl App {
             #[cfg(not(debug_assertions))]
             let update_auto_yes = false;
 
+            let update_ui = update_progress::ProgressWindow::new();
+
             Ok(Self {
                 log,
                 surfaces,
@@ -520,10 +527,13 @@ impl App {
                 update_page_url: None,
                 update_busy: false,
                 update_progress: None,
+                update_version: None,
+                update_ui,
                 next_update_check,
                 update_api,
                 update_auto_yes,
                 after_update: args.after_update,
+                after_update_notified: false,
                 cleanup_done: false,
                 original_args,
             })
@@ -794,7 +804,22 @@ impl App {
             if self.update_progress != Some(progress) {
                 self.update_progress = Some(progress);
                 self.tray.set_tip(&format!("正在下载更新 {progress}%…"));
+                if let Some(ui) = self.update_ui.as_mut() {
+                    let detail = match self.update_version.as_deref() {
+                        Some(v) => format!("v{v} · {progress}%"),
+                        None => format!("{progress}%"),
+                    };
+                    ui.set("正在下载 SnowTale 更新", &detail, Some(progress));
+                }
             }
+        }
+
+        if self.after_update && !self.after_update_notified {
+            self.after_update_notified = true;
+            self.tray.show_balloon(
+                "SnowTale 更新完成",
+                &format!("已更新到 v{}", update::VERSION),
+            );
         }
     }
 
@@ -857,6 +882,10 @@ impl App {
             update::UpdateEvent::Failed(error) => {
                 self.log.line(&format!("update failed: {error}"));
                 self.tray.reset_tip();
+                self.update_version = None;
+                if let Some(ui) = self.update_ui.as_mut() {
+                    ui.hide();
+                }
                 let page = self
                     .update_page_url
                     .clone()
@@ -878,6 +907,14 @@ impl App {
                     path.display()
                 ));
                 self.tray.reset_tip();
+                self.update_version = None;
+                if let Some(ui) = self.update_ui.as_mut() {
+                    ui.set(
+                        "正在安装更新并重启…",
+                        &format!("SnowTale v{}", info.version),
+                        Some(100),
+                    );
+                }
                 self.update_available = None;
                 let page = self
                     .update_page_url
@@ -898,6 +935,9 @@ impl App {
                             Err(error) => {
                                 self.log
                                     .line(&format!("update spawn failed: {error}"));
+                                if let Some(ui) = self.update_ui.as_mut() {
+                                    ui.hide();
+                                }
                                 match update::install::rollback(&target) {
                                     Ok(()) => Some(UpdateAction::Message(
                                         format!(
@@ -926,6 +966,9 @@ impl App {
                     Err(error) => {
                         self.log
                             .line(&format!("update install failed: {error}"));
+                        if let Some(ui) = self.update_ui.as_mut() {
+                            ui.hide();
+                        }
                         Some(UpdateAction::MessageOpenPage(
                             format!(
                                 "无法自动替换程序文件：\n{error}\n\n已下载到：\n{}\n\n要打开发布页吗？",
@@ -950,7 +993,15 @@ impl App {
             .line(&format!("update download started: v{}", info.version));
         self.update_busy = true;
         self.update_progress = Some(0);
+        self.update_version = Some(info.version.clone());
         self.tray.set_tip("正在下载更新 0%…");
+        if let Some(ui) = self.update_ui.as_mut() {
+            ui.show(
+                "正在下载 SnowTale 更新",
+                &format!("v{} · 0%", info.version),
+                Some(0),
+            );
+        }
         update::start_download(self.surfaces[0].hwnd, info);
     }
 
@@ -1106,13 +1157,45 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     let Ok(menu) = CreatePopupMenu() else {
         return;
     };
-    let (available, busy) =
-        with_app(|app| (app.update_available.clone(), app.update_busy)).unwrap_or((None, false));
+    let (available, busy, progress, target_version) = with_app(|app| {
+        (
+            app.update_available.clone(),
+            app.update_busy,
+            app.update_progress,
+            app.update_version.clone(),
+        )
+    })
+    .unwrap_or((None, false, None, None));
 
+    let version_label: Vec<u16> = format!("SnowTale v{}", update::VERSION)
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let _ = AppendMenuW(
+        menu,
+        MF_STRING | MF_GRAYED,
+        0,
+        PCWSTR(version_label.as_ptr()),
+    );
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(menu, MF_STRING, 1, w!("暂停 / 继续"));
-    let _ = AppendMenuW(menu, MF_STRING, 3, w!("检查更新"));
-    if let Some(info) = &available {
-        if !busy {
+    if busy {
+        let status = if let Some(p) = progress {
+            match &target_version {
+                Some(v) => format!("正在下载更新 v{v} · {p}%…"),
+                None => format!("正在下载更新 {p}%…"),
+            }
+        } else {
+            "正在检查更新…".to_string()
+        };
+        let label: Vec<u16> = status
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(label.as_ptr()));
+    } else {
+        let _ = AppendMenuW(menu, MF_STRING, 3, w!("检查更新"));
+        if let Some(info) = &available {
             let label: Vec<u16> = format!("下载并安装更新 v{}", info.version)
                 .encode_utf16()
                 .chain(std::iter::once(0))

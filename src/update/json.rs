@@ -77,10 +77,16 @@ fn parse_asset(object: &str) -> Result<ParsedAsset, String> {
 
 pub fn select_asset<'a>(release: &'a ParsedRelease, tag: &str) -> Option<&'a ParsedAsset> {
     let exact = format!("SnowTale-Windows-{tag}-x64.exe");
-    release
-        .assets
-        .iter()
-        .find(|a| a.name == exact && safe_name(&a.name))
+    let pick = |name: &str| {
+        release
+            .assets
+            .iter()
+            .find(|a| a.name == name && safe_name(&a.name))
+    };
+    // Newer releases use the stable, unversioned name; older releases used
+    // the versioned asset name.
+    pick("SnowTale-Windows-x64.exe")
+        .or_else(|| pick(&exact))
         .or_else(|| {
             release
                 .assets
@@ -336,6 +342,30 @@ mod tests {
         let release = parse_latest_release(FIXTURE).unwrap();
         let asset = select_asset(&release, "v0.1.3").unwrap();
         assert_eq!(asset.name, "SnowTale-Windows-v0.1.3-x64.exe");
+    }
+
+    #[test]
+    fn selects_stable_asset_name() {
+        let release = ParsedRelease {
+            tag: "v0.1.4".into(),
+            html_url: String::new(),
+            assets: vec![
+                ParsedAsset {
+                    name: "SHA256SUMS".into(),
+                    url: "https://example.invalid/SHA256SUMS".into(),
+                    size: 90,
+                    digest: None,
+                },
+                ParsedAsset {
+                    name: "SnowTale-Windows-x64.exe".into(),
+                    url: "https://example.invalid/SnowTale-Windows-x64.exe".into(),
+                    size: 900000,
+                    digest: None,
+                },
+            ],
+        };
+        let asset = select_asset(&release, "v0.1.4").unwrap();
+        assert_eq!(asset.name, "SnowTale-Windows-x64.exe");
     }
 
     #[test]

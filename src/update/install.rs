@@ -11,9 +11,13 @@ const STALE_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 #[derive(Debug, Clone)]
 pub struct InstallTarget {
     pub exe_path: PathBuf,
+    /// Where the old executable lived before the update.
+    pub old_exe_path: PathBuf,
     pub new_path: PathBuf,
     pub old_path: PathBuf,
 }
+
+const STABLE_ASSET_NAME: &str = "SnowTale-Windows-x64.exe";
 
 fn sibling(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path
@@ -24,9 +28,29 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
     path.with_file_name(name)
 }
 
+/// Older releases shipped as `SnowTale-Windows-vX.Y.Z-x64.exe`; newer ones use
+/// the stable `SnowTale-Windows-x64.exe`. When updating an old versioned copy,
+/// move it to the stable name once so the file name no longer goes stale.
+fn target_exe_path(exe_path: &Path, verified: &Path) -> PathBuf {
+    let verified_name = verified.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let Some(current_name) = exe_path.file_name().and_then(|n| n.to_str()) else {
+        return exe_path.to_path_buf();
+    };
+    let versioned = current_name.starts_with("SnowTale-Windows-v")
+        && current_name.ends_with("-x64.exe");
+    if verified_name == STABLE_ASSET_NAME && versioned {
+        let stable = exe_path.with_file_name(STABLE_ASSET_NAME);
+        if !stable.exists() {
+            return stable;
+        }
+    }
+    exe_path.to_path_buf()
+}
+
 pub fn install_at(exe_path: &Path, verified: &Path) -> Result<InstallTarget, String> {
-    let new_path = sibling(exe_path, ".new");
-    let old_path = sibling(exe_path, ".old");
+    let target_path = target_exe_path(exe_path, verified);
+    let new_path = sibling(&target_path, ".new");
+    let old_path = sibling(&target_path, ".old");
 
     std::fs::copy(verified, &new_path)
         .map_err(|e| format!("copy {} to {}: {e}", verified.display(), new_path.display()))?;
@@ -41,7 +65,7 @@ pub fn install_at(exe_path: &Path, verified: &Path) -> Result<InstallTarget, Str
         ));
     }
 
-    if let Err(error) = std::fs::rename(&new_path, exe_path) {
+    if let Err(error) = std::fs::rename(&new_path, &target_path) {
         let restore = std::fs::rename(&old_path, exe_path);
         let _ = std::fs::remove_file(&new_path);
         return Err(match restore {
@@ -53,7 +77,8 @@ pub fn install_at(exe_path: &Path, verified: &Path) -> Result<InstallTarget, Str
     }
 
     Ok(InstallTarget {
-        exe_path: exe_path.to_path_buf(),
+        exe_path: target_path,
+        old_exe_path: exe_path.to_path_buf(),
         new_path,
         old_path,
     })
@@ -72,7 +97,7 @@ pub fn rollback(target: &InstallTarget) -> Result<(), String> {
         ));
     }
     let _ = std::fs::remove_file(&target.exe_path);
-    std::fs::rename(&target.old_path, &target.exe_path)
+    std::fs::rename(&target.old_path, &target.old_exe_path)
         .map_err(|e| format!("rollback {}: {e}", target.old_path.display()))
 }
 
@@ -196,6 +221,44 @@ mod tests {
         assert!(install_at(&exe, &missing).is_err());
         assert_eq!(std::fs::read(&exe).unwrap(), b"old");
         assert!(!dir.join("snowtale-win.exe.new").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_at_migrates_versioned_release_name() {
+        let dir = temp_dir();
+        let updates = dir.join("updates");
+        std::fs::create_dir_all(&updates).unwrap();
+        let old_exe = dir.join("SnowTale-Windows-v0.1.2-x64.exe");
+        let verified = updates.join("SnowTale-Windows-x64.exe");
+        write(&old_exe, b"old");
+        write(&verified, b"new");
+
+        let target = install_at(&old_exe, &verified).unwrap();
+        let stable = dir.join("SnowTale-Windows-x64.exe");
+        assert_eq!(target.exe_path, stable);
+        assert_eq!(target.old_exe_path, old_exe);
+        assert_eq!(std::fs::read(&stable).unwrap(), b"new");
+        assert!(!old_exe.exists());
+        assert_eq!(std::fs::read(&target.old_path).unwrap(), b"old");
+
+        rollback(&target).unwrap();
+        assert_eq!(std::fs::read(&old_exe).unwrap(), b"old");
+        assert!(!stable.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_at_keeps_custom_exe_name() {
+        let dir = temp_dir();
+        let exe = dir.join("MySnowTale.exe");
+        let verified = dir.join("SnowTale-Windows-x64.exe");
+        write(&exe, b"old");
+        write(&verified, b"new");
+
+        let target = install_at(&exe, &verified).unwrap();
+        assert_eq!(target.exe_path, exe);
+        assert_eq!(std::fs::read(&exe).unwrap(), b"new");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

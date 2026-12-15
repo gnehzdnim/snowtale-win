@@ -46,7 +46,7 @@ use windows::Win32::Graphics::Dxgi::{
 
 use crate::balls::{Ball, Balls, Consume};
 use crate::snow::SnowField;
-use crate::windows::{Clump, Pile, TrackedWindow, WindowTracker, COL_W};
+use crate::windows::{Clump, Host, Pile, TrackedWindow, WindowTracker, COL_W};
 use windows_numerics::{Matrix3x2, Vector2};
 use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
@@ -178,6 +178,11 @@ struct Santa {
     gift_timer: f32,
 }
 
+/// Seconds a resting gift stays before it fades out; the last
+/// `GIFT_FADE_SECS` of that are spent fading.
+const GIFT_REST_LIFETIME: f32 = 45.0;
+const GIFT_FADE_SECS: f32 = 3.0;
+
 struct Gift {
     x: f32,
     y: f32,
@@ -185,6 +190,53 @@ struct Gift {
     vy: f32,
     rest: bool,
     red: bool,
+    host: Host,
+    host_x: f32,
+    rest_age: f32,
+}
+
+fn step_gifts(gifts: &mut Vec<Gift>, tracker: &WindowTracker, height: f32, dt: f32) {
+    for g in gifts.iter_mut() {
+        if g.rest {
+            g.rest_age += dt;
+            // Follow the snow surface it rests on; if the window is gone,
+            // drop it so it falls to whatever is below.
+            if let Some(pile) = tracker.pile(g.host) {
+                let dx = pile.min_x - g.host_x;
+                if dx != 0.0 {
+                    g.x += dx;
+                    g.host_x = pile.min_x;
+                }
+                g.y = pile.top_y - pile.height_at(g.x) - 4.0;
+                continue;
+            }
+            g.rest = false;
+            g.rest_age = 0.0;
+            g.vx = 0.0;
+            g.vy = 0.0;
+        }
+        g.vy += 900.0 * dt;
+        let prev_y = g.y;
+        g.x += g.vx * dt;
+        g.y += g.vy * dt;
+        // Probe from the previous position so a fast fall can't tunnel
+        // through a window top in a single frame.
+        if let Some((idx, top)) = tracker.surface_at(g.x, prev_y) {
+            if g.y + 4.0 >= top {
+                g.y = top - 4.0;
+                g.rest = true;
+                g.rest_age = 0.0;
+                g.host = tracker.host_for_index(idx);
+                g.host_x = tracker.pile(g.host).map(|p| p.min_x).unwrap_or(0.0);
+                g.vx = 0.0;
+                g.vy = 0.0;
+            }
+        }
+    }
+    gifts.retain(|g| g.y < height + 40.0 && g.rest_age < GIFT_REST_LIFETIME);
+    while gifts.len() > 24 {
+        gifts.remove(0);
+    }
 }
 
 fn make_poly(factory: &ID2D1Factory1, pts: &[Vector2]) -> Result<ID2D1PathGeometry> {
@@ -823,6 +875,9 @@ impl Surface {
                 vy: self.festive_rng.range(20.0, 60.0),
                 rest: false,
                 red: self.festive_rng.unit() < 0.5,
+                host: Host::Ground,
+                host_x: 0.0,
+                rest_age: 0.0,
             });
         }
         while self.gifts.len() > 24 {
@@ -1358,27 +1413,12 @@ impl Surface {
                 vy: self.festive_rng.range(40.0, 90.0),
                 rest: false,
                 red,
+                host: Host::Ground,
+                host_x: 0.0,
+                rest_age: 0.0,
             });
         }
-
-        for g in &mut self.gifts {
-            if g.rest {
-                continue;
-            }
-            g.vy += 900.0 * dt;
-            g.x += g.vx * dt;
-            g.y += g.vy * dt;
-            if let Some((_, top)) = self.tracker.surface_at(g.x, g.y) {
-                if g.y + 4.0 >= top {
-                    g.y = top - 4.0;
-                    g.rest = true;
-                }
-            }
-        }
-        self.gifts.retain(|g| g.y < self.height + 40.0);
-        while self.gifts.len() > 24 {
-            self.gifts.remove(0);
-        }
+        step_gifts(&mut self.gifts, &self.tracker, self.height, dt);
 
         // Automatic snowplow on the snowiest window.
         self.plow_timer -= dt;
@@ -2139,6 +2179,13 @@ impl Surface {
                 } else {
                     &self.gift_green_brush
                 };
+                let alpha = if g.rest {
+                    ((GIFT_REST_LIFETIME - g.rest_age) / GIFT_FADE_SECS).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let _ = brush.SetOpacity(alpha);
+                let _ = self.ribbon_brush.SetOpacity(alpha);
                 let _ = ID2D1RenderTarget::FillRectangle(&self.ctx, &rect, brush);
                 let ribbon = D2D_RECT_F {
                     left: g.x - 0.9 * sc,
@@ -2148,6 +2195,9 @@ impl Surface {
                 };
                 let _ = ID2D1RenderTarget::FillRectangle(&self.ctx, &ribbon, &self.ribbon_brush);
             }
+            let _ = self.gift_red_brush.SetOpacity(1.0);
+            let _ = self.gift_green_brush.SetOpacity(1.0);
+            let _ = self.ribbon_brush.SetOpacity(1.0);
         }
     }
 
@@ -2406,5 +2456,104 @@ fn make_ball_sprite(ctx: &ID2D1DeviceContext) -> Result<ID2D1Bitmap1> {
             (S * 4) as u32,
             &props,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::windows::{Pile, TrackedWindow};
+    use windows::Win32::Foundation::{HWND, RECT};
+
+    fn tracker_with_window(hwnd: isize) -> WindowTracker {
+        let mut tracker = WindowTracker::new(30.0);
+        tracker.windows.push(TrackedWindow {
+            hwnd: HWND(hwnd as *mut std::ffi::c_void),
+            rect: RECT {
+                left: 100,
+                top: 200,
+                right: 400,
+                bottom: 500,
+            },
+            z: 0,
+            collect: true,
+            pile: Some(Pile::new(100.0, 200.0, 300.0, 30.0)),
+        });
+        tracker
+    }
+
+    fn falling_gift() -> Gift {
+        Gift {
+            x: 150.0,
+            y: 100.0,
+            vx: 0.0,
+            vy: 0.0,
+            rest: false,
+            red: true,
+            host: Host::Ground,
+            host_x: 0.0,
+            rest_age: 0.0,
+        }
+    }
+
+    #[test]
+    fn gift_falls_after_host_window_disappears() {
+        let mut tracker = tracker_with_window(1);
+        let mut gifts = vec![falling_gift()];
+        for _ in 0..60 {
+            step_gifts(&mut gifts, &tracker, 1200.0, 1.0 / 60.0);
+        }
+        assert!(gifts[0].rest, "gift should come to rest on the window");
+        assert!((gifts[0].y - 196.0).abs() < 0.01);
+
+        tracker.windows.clear();
+        let y_before = gifts[0].y;
+        step_gifts(&mut gifts, &tracker, 1200.0, 1.0 / 60.0);
+        assert!(!gifts[0].rest, "gift should resume falling when its window is gone");
+        assert!(gifts[0].y > y_before, "gift should move downward after falling");
+    }
+
+    #[test]
+    fn resting_gift_follows_moving_host_window() {
+        let mut tracker = tracker_with_window(1);
+        let mut gifts = vec![falling_gift()];
+        for _ in 0..60 {
+            step_gifts(&mut gifts, &tracker, 1200.0, 1.0 / 60.0);
+        }
+        assert!(gifts[0].rest);
+
+        // Window moves right by 50px and down by 30px.
+        tracker.windows[0].rect = RECT {
+            left: 150,
+            top: 230,
+            right: 450,
+            bottom: 530,
+        };
+        tracker.windows[0].pile = Some(Pile::new(150.0, 230.0, 300.0, 30.0));
+        step_gifts(&mut gifts, &tracker, 1200.0, 1.0 / 60.0);
+        assert!((gifts[0].x - 200.0).abs() < 0.01, "gift should move with window");
+        assert!((gifts[0].y - 226.0).abs() < 0.01, "gift should stay on top of window");
+    }
+
+    #[test]
+    fn resting_gift_expires_after_lifetime() {
+        let tracker = tracker_with_window(1);
+        let mut gifts = vec![falling_gift()];
+        for _ in 0..60 {
+            step_gifts(&mut gifts, &tracker, 1200.0, 1.0 / 60.0);
+        }
+        assert!(gifts[0].rest);
+
+        // Still present 40 seconds after landing.
+        for _ in 0..(40 * 60) {
+            step_gifts(&mut gifts, &tracker, 1200.0, 1.0 / 60.0);
+        }
+        assert_eq!(gifts.len(), 1, "gift should still exist before its lifetime");
+
+        // Gone a few seconds past the lifetime.
+        for _ in 0..(10 * 60) {
+            step_gifts(&mut gifts, &tracker, 1200.0, 1.0 / 60.0);
+        }
+        assert!(gifts.is_empty(), "gift should fade out after its lifetime");
     }
 }

@@ -66,7 +66,7 @@ pub struct Pile {
 }
 
 impl Pile {
-    fn new(min_x: f32, top_y: f32, width: f32, max_h: f32) -> Self {
+    pub(crate) fn new(min_x: f32, top_y: f32, width: f32, max_h: f32) -> Self {
         let n = ((width / COL_W).ceil() as usize).max(1);
         Self {
             min_x,

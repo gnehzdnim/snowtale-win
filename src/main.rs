@@ -158,7 +158,6 @@ struct App {
     log: log::Log,
     surfaces: Vec<Surface>,
     stats: stats::Stats,
-    stats_text: String,
     visible: bool,
     tray: tray::Tray,
     timer: HANDLE,
@@ -507,7 +506,6 @@ impl App {
                 log,
                 surfaces,
                 stats: stats::Stats::new(),
-                stats_text: format!("SnowTale PoC — {total_flakes} flakes"),
                 visible: true,
                 tray,
                 timer,
@@ -557,10 +555,6 @@ impl App {
             let flakes: usize = self.surfaces.iter().map(|s| s.flake_count()).sum();
             let balls: usize = self.surfaces.iter().map(|s| s.ball_count()).sum();
             let snow: f32 = self.surfaces.iter().map(|s| s.snow_mass()).sum();
-            self.stats_text = format!(
-                "SnowTale PoC   FPS {:.0}   snow {}   CPU {:.1}%   GPU {:.1}%   MEM {:.0} MB",
-                s.fps, flakes, s.cpu, s.gpu, s.mem_mb
-            );
             self.log.line(&format!(
                 "fps={:.1} cpu={:.1}% mem={:.1}MB gpu3d={:.1}% flakes={} balls={} pile={:.0} visible={} idle={}s",
                 s.fps,
@@ -588,12 +582,7 @@ impl App {
 
         if self.visible {
             for surface in &mut self.surfaces {
-                match surface.draw(
-                    dt,
-                    &self.stats_text,
-                    !self.clear_only,
-                    self.red_debug,
-                ) {
+                match surface.draw(dt, !self.clear_only, self.red_debug) {
                     Ok(hr) => {
                         if hr != 0 {
                             self.present_anomalies += 1;

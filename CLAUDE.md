@@ -113,7 +113,7 @@ D2D device context, `WindowTracker`, snow field, snowballs, and all festive enti
 3. `snow.update(dt, tracker, landings)` and deposit landings into piles
 4. `update_clumps`
 5. `BeginDraw` → clear transparent, then back-to-front: piles, balls, garlands, trees, buddies,
-   plow, meteors, Santa, gifts, sparkles, clumps, flakes, stats text → `EndDraw` → `Present(1, 0)`
+   plow, meteors, Santa, gifts, sparkles, clumps, flakes → `EndDraw` → `Present(1, 0)`
 
 `Present` returns a raw HRESULT which is logged when non-zero (`DXGI_STATUS_OCCLUDED` is expected
 occasionally); draw errors are counted and only the first five are logged.

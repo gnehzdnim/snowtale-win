@@ -3,7 +3,7 @@
 use std::mem::ManuallyDrop;
 use std::time::Instant;
 
-use windows::core::{w, Interface, Result, IUnknown};
+use windows::core::{Interface, Result, IUnknown};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1PathGeometry,
     ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
     D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
-    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
+    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_ELLIPSE,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_INTERPOLATION_MODE_LINEAR,
 };
 use windows::Win32::Graphics::Direct3D::{
@@ -28,12 +28,6 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
-};
-use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat,
-    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-    DWRITE_TEXT_ALIGNMENT_LEADING,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -300,9 +294,6 @@ pub struct Surface {
     _target: ID2D1Bitmap1,
     flake_sheet: ID2D1Bitmap1,
     santa_sprite: ID2D1Bitmap1,
-    text_format: IDWriteTextFormat,
-    text_brush: ID2D1SolidColorBrush,
-    shadow_brush: ID2D1SolidColorBrush,
     snow_brush: ID2D1SolidColorBrush,
     ink_brush: ID2D1SolidColorBrush,
     carrot_brush: ID2D1SolidColorBrush,
@@ -407,37 +398,9 @@ impl Surface {
             let target = ctx.CreateBitmapFromDxgiSurface(&backbuffer, Some(&target_props))?;
             ctx.SetTarget(&target);
 
-            // --- Remaining D2D/DWrite resources (after the target is bound) ---
+            // --- Remaining D2D resources (after the target is bound) ---
             let flake_sheet = load_png_bitmap(&ctx, SNOWFLAKE_SHEET_PNG)?;
             let santa_sprite = load_png_bitmap(&ctx, SANTA_PNG)?;
-
-            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let text_format = dwrite.CreateTextFormat(
-                w!("Segoe UI"),
-                None::<&IDWriteFontCollection>,
-                DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                14.0,
-                w!("en-us"),
-            )?;
-            text_format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
-            text_format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
-
-            let white = D2D1_COLOR_F {
-                r: 1.0,
-                g: 1.0,
-                b: 1.0,
-                a: 0.92,
-            };
-            let black = D2D1_COLOR_F {
-                r: 0.0,
-                g: 0.0,
-                b: 0.0,
-                a: 0.55,
-            };
-            let text_brush = ctx.CreateSolidColorBrush(&white, None)?;
-            let shadow_brush = ctx.CreateSolidColorBrush(&black, None)?;
 
             let snow_white = D2D1_COLOR_F {
                 r: 0.97,
@@ -629,9 +592,6 @@ impl Surface {
                 _target: target,
                 flake_sheet,
                 santa_sprite,
-                text_format,
-                text_brush,
-                shadow_brush,
                 snow_brush,
                 ink_brush,
                 carrot_brush,
@@ -902,7 +862,6 @@ impl Surface {
     pub fn draw(
         &mut self,
         dt: f32,
-        stats_text: &str,
         draw_content: bool,
         red_debug: bool,
     ) -> Result<i32> {
@@ -1021,39 +980,6 @@ impl Surface {
                         None,
                     );
                 }
-
-                // PoC stats readout.
-                let text: Vec<u16> = stats_text.encode_utf16().collect();
-                let rect = D2D_RECT_F {
-                    left: 18.0,
-                    top: 14.0,
-                    right: (self.width - 18.0).max(200.0),
-                    bottom: 42.0,
-                };
-                let shadow = D2D_RECT_F {
-                    left: rect.left + 1.0,
-                    top: rect.top + 1.0,
-                    right: rect.right + 1.0,
-                    bottom: rect.bottom + 1.0,
-                };
-                ID2D1RenderTarget::DrawText(
-                    &self.ctx,
-                    &text,
-                    &self.text_format,
-                    &shadow,
-                    &self.shadow_brush,
-                    D2D1_DRAW_TEXT_OPTIONS_NONE,
-                    DWRITE_MEASURING_MODE_NATURAL,
-                );
-                ID2D1RenderTarget::DrawText(
-                    &self.ctx,
-                    &text,
-                    &self.text_format,
-                    &rect,
-                    &self.text_brush,
-                    D2D1_DRAW_TEXT_OPTIONS_NONE,
-                    DWRITE_MEASURING_MODE_NATURAL,
-                );
             }
 
             self.ctx.EndDraw(None, None)?;

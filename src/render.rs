@@ -3,7 +3,7 @@
 use std::mem::ManuallyDrop;
 use std::time::Instant;
 
-use windows::core::{Interface, Result, IUnknown};
+use windows::core::{w, Interface, Result, IUnknown};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1PathGeometry,
     ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
     D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
-    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_ELLIPSE,
+    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_INTERPOLATION_MODE_LINEAR,
 };
 use windows::Win32::Graphics::Direct3D::{
@@ -28,6 +28,12 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat,
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+    DWRITE_TEXT_ALIGNMENT_LEADING,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -51,6 +57,12 @@ const SNOWFLAKE_SHEET_PNG: &[u8] = include_bytes!("../assets/snowflakes.png");
 const FLAKE_SHEET_CELL: f32 = 128.0;
 /// Santa in his sleigh with two reindeer, flying right.
 const SANTA_PNG: &[u8] = include_bytes!("../assets/santa.png");
+/// 4x4 sprite sheet: rows are puppy, penguin, reindeer, gingerbread; columns
+/// are walk-cycle frames.
+const BUDDIES_PNG: &[u8] = include_bytes!("../assets/buddies.png");
+const BUDDY_SHEET_CELL: f32 = 192.0;
+/// Yellow snowplow facing right with its front blade.
+const PLOW_PNG: &[u8] = include_bytes!("../assets/plow.png");
 
 /// Device-level resources shared by all monitors.
 pub struct Gfx {
@@ -294,6 +306,11 @@ pub struct Surface {
     _target: ID2D1Bitmap1,
     flake_sheet: ID2D1Bitmap1,
     santa_sprite: ID2D1Bitmap1,
+    buddy_sheet: ID2D1Bitmap1,
+    plow_sprite: ID2D1Bitmap1,
+    text_format: IDWriteTextFormat,
+    text_brush: ID2D1SolidColorBrush,
+    shadow_brush: ID2D1SolidColorBrush,
     snow_brush: ID2D1SolidColorBrush,
     ink_brush: ID2D1SolidColorBrush,
     carrot_brush: ID2D1SolidColorBrush,
@@ -322,7 +339,6 @@ pub struct Surface {
     sparkles: Vec<Sparkle>,
     plow: Option<Plow>,
     plow_timer: f32,
-    plow_brush: ID2D1SolidColorBrush,
     buddies: Vec<Buddy>,
     festive_rng: crate::snow::Rng,
     time: f32,
@@ -401,6 +417,35 @@ impl Surface {
             // --- Remaining D2D resources (after the target is bound) ---
             let flake_sheet = load_png_bitmap(&ctx, SNOWFLAKE_SHEET_PNG)?;
             let santa_sprite = load_png_bitmap(&ctx, SANTA_PNG)?;
+            let buddy_sheet = load_png_bitmap(&ctx, BUDDIES_PNG)?;
+            let plow_sprite = load_png_bitmap(&ctx, PLOW_PNG)?;
+
+            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let text_format = dwrite.CreateTextFormat(
+                w!("Segoe UI"),
+                None::<&IDWriteFontCollection>,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                14.0,
+                w!("en-us"),
+            )?;
+            text_format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+            text_format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
+            let white = D2D1_COLOR_F {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 0.92,
+            };
+            let black = D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.55,
+            };
+            let text_brush = ctx.CreateSolidColorBrush(&white, None)?;
+            let shadow_brush = ctx.CreateSolidColorBrush(&black, None)?;
 
             let snow_white = D2D1_COLOR_F {
                 r: 0.97,
@@ -543,16 +588,6 @@ impl Surface {
                 None,
             )?;
 
-            let plow_brush = ctx.CreateSolidColorBrush(
-                &D2D1_COLOR_F {
-                    r: 1.0,
-                    g: 0.78,
-                    b: 0.15,
-                    a: 1.0,
-                },
-                None,
-            )?;
-
             let tree_scale = (height as f32 / 1080.0).clamp(1.0, 2.0) * 0.9;
             let trees = if width >= 900 {
                 vec![
@@ -592,6 +627,11 @@ impl Surface {
                 _target: target,
                 flake_sheet,
                 santa_sprite,
+                buddy_sheet,
+                plow_sprite,
+                text_format,
+                text_brush,
+                shadow_brush,
                 snow_brush,
                 ink_brush,
                 carrot_brush,
@@ -620,7 +660,6 @@ impl Surface {
                 sparkles: Vec::new(),
                 plow: None,
                 plow_timer: 20.0,
-                plow_brush,
                 buddies: vec![
                     Buddy::new(0, width as f32 * 0.22, height as f32, 1.0),
                     Buddy::new(1, width as f32 * 0.48, height as f32, -1.0),
@@ -862,6 +901,7 @@ impl Surface {
     pub fn draw(
         &mut self,
         dt: f32,
+        stats_text: Option<&str>,
         draw_content: bool,
         red_debug: bool,
     ) -> Result<i32> {
@@ -978,6 +1018,40 @@ impl Surface {
                         D2D1_INTERPOLATION_MODE_LINEAR,
                         Some(&src),
                         None,
+                    );
+                }
+
+                if let Some(text) = stats_text.filter(|t| !t.is_empty()) {
+                    let wide: Vec<u16> = text.encode_utf16().collect();
+                    let rect = D2D_RECT_F {
+                        left: 18.0,
+                        top: 14.0,
+                        right: (self.width - 18.0).max(200.0),
+                        bottom: 42.0,
+                    };
+                    let shadow = D2D_RECT_F {
+                        left: rect.left + 1.0,
+                        top: rect.top + 1.0,
+                        right: rect.right + 1.0,
+                        bottom: rect.bottom + 1.0,
+                    };
+                    ID2D1RenderTarget::DrawText(
+                        &self.ctx,
+                        &wide,
+                        &self.text_format,
+                        &shadow,
+                        &self.shadow_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_NONE,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                    ID2D1RenderTarget::DrawText(
+                        &self.ctx,
+                        &wide,
+                        &self.text_format,
+                        &rect,
+                        &self.text_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_NONE,
+                        DWRITE_MEASURING_MODE_NATURAL,
                     );
                 }
             }
@@ -1535,47 +1609,29 @@ impl Surface {
             let _ = self.ctx.SetTransform(&transform);
 
             let wave = D2D1_ELLIPSE {
-                point: Vector2 { x: 20.0, y: 0.0 },
+                point: Vector2 { x: 20.0, y: -3.0 },
                 radiusX: 13.0,
                 radiusY: (p.wave * 0.45).max(2.5),
             };
             let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &wave, &self.snow_brush);
 
-            let blade = D2D_RECT_F {
-                left: 14.0,
-                top: -13.0,
-                right: 18.0,
-                bottom: -1.0,
+            let size = self.plow_sprite.GetSize();
+            let w = 45.0;
+            let h = w * size.height / size.width;
+            let dst = D2D_RECT_F {
+                left: -w * 0.5,
+                top: -h,
+                right: w * 0.5,
+                bottom: 0.0,
             };
-            let _ = ID2D1RenderTarget::FillRectangle(&self.ctx, &blade, &self.ink_brush);
-            let body = D2D_RECT_F {
-                left: -16.0,
-                top: -10.0,
-                right: 14.0,
-                bottom: -2.0,
-            };
-            let _ = ID2D1RenderTarget::FillRectangle(&self.ctx, &body, &self.plow_brush);
-            let cab = D2D_RECT_F {
-                left: -12.0,
-                top: -17.0,
-                right: -2.0,
-                bottom: -10.0,
-            };
-            let _ = ID2D1RenderTarget::FillRectangle(&self.ctx, &cab, &self.snow_brush);
-            for wx in [-10.0f32, 4.0] {
-                let wheel = D2D1_ELLIPSE {
-                    point: Vector2 { x: wx, y: -1.0 },
-                    radiusX: 3.2,
-                    radiusY: 3.2,
-                };
-                let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &wheel, &self.ink_brush);
-            }
-            let beacon = D2D1_ELLIPSE {
-                point: Vector2 { x: -7.0, y: -19.0 },
-                radiusX: 2.0,
-                radiusY: 2.0,
-            };
-            let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &beacon, &self.star_brush);
+            self.ctx.DrawBitmap(
+                &self.plow_sprite,
+                Some(&dst),
+                1.0,
+                D2D1_INTERPOLATION_MODE_LINEAR,
+                None,
+                None,
+            );
 
             let identity = Matrix3x2::identity();
             let _ = self.ctx.SetTransform(&identity);
@@ -1600,12 +1656,38 @@ impl Surface {
                     m32: b.y - bob,
                 };
                 let _ = self.ctx.SetTransform(&transform);
-                match b.kind {
-                    0 => self.draw_puppy(),
-                    1 => self.draw_penguin(),
-                    2 => self.draw_reindeer(),
-                    _ => self.draw_gingerbread(),
-                }
+
+                let row = (b.kind & 3) as f32;
+                let frame = if b.walking && !b.falling && !b.dragging {
+                    ((b.phase / std::f32::consts::TAU) * 4.0).floor() as i64
+                } else {
+                    0
+                };
+                let col = frame.rem_euclid(4) as f32;
+                let src = D2D_RECT_F {
+                    left: col * BUDDY_SHEET_CELL,
+                    top: row * BUDDY_SHEET_CELL,
+                    right: (col + 1.0) * BUDDY_SHEET_CELL,
+                    bottom: (row + 1.0) * BUDDY_SHEET_CELL,
+                };
+                // Character height is 40 local units; feet sit 19 px above
+                // the bottom of each 192 px cell in the sprite sheet.
+                let s = 40.0 * BUDDY_SHEET_CELL / 136.0;
+                let dst = D2D_RECT_F {
+                    left: -s * 0.5,
+                    top: -s * 173.0 / BUDDY_SHEET_CELL,
+                    right: s * 0.5,
+                    bottom: s * 19.0 / BUDDY_SHEET_CELL,
+                };
+                self.ctx.DrawBitmap(
+                    &self.buddy_sheet,
+                    Some(&dst),
+                    1.0,
+                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    Some(&src),
+                    None,
+                );
+
                 if b.falling {
                     // Scalloped red/white canopy that inflates, tilts with the
                     // wind and hangs from two strings.
@@ -1675,218 +1757,6 @@ impl Surface {
             let _ = self.ctx.SetTransform(&identity);
         }
     }
-
-    fn draw_puppy(&self) {
-        unsafe {
-            let body = D2D1_ELLIPSE {
-                point: Vector2 { x: 0.0, y: -12.0 },
-                radiusX: 10.0,
-                radiusY: 8.0,
-            };
-            let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &body, &self.trunk_brush);
-            let _ = ID2D1RenderTarget::DrawLine(
-                &self.ctx,
-                Vector2 { x: -9.0, y: -12.0 },
-                Vector2 { x: -15.0, y: -18.0 },
-                &self.trunk_brush,
-                2.0,
-                None,
-            );
-            for (ex, ang) in [(-7.0f32, -0.35f32), (7.0, 0.35)] {
-                let ear = D2D1_ELLIPSE {
-                    point: Vector2 {
-                        x: ex,
-                        y: -32.0,
-                    },
-                    radiusX: 3.6,
-                    radiusY: 6.5,
-                };
-                let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &ear, &self.trunk_brush);
-                let _ = ang;
-            }
-            let head = D2D1_ELLIPSE {
-                point: Vector2 { x: 0.0, y: -27.0 },
-                radiusX: 8.0,
-                radiusY: 7.5,
-            };
-            let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &head, &self.trunk_brush);
-            let muzzle = D2D1_ELLIPSE {
-                point: Vector2 { x: 0.0, y: -24.5 },
-                radiusX: 4.5,
-                radiusY: 3.2,
-            };
-            let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &muzzle, &self.snow_brush);
-            self.fill_circle(-3.0, -29.0, 1.2, &self.ink_brush);
-            self.fill_circle(3.0, -29.0, 1.2, &self.ink_brush);
-            self.fill_circle(0.0, -25.5, 1.5, &self.ink_brush);
-            for lx in [-5.0f32, 5.0] {
-                let _ = ID2D1RenderTarget::DrawLine(
-                    &self.ctx,
-                    Vector2 { x: lx, y: -6.0 },
-                    Vector2 { x: lx, y: 0.0 },
-                    &self.trunk_brush,
-                    2.2,
-                    None,
-                );
-            }
-        }
-    }
-
-    fn draw_penguin(&self) {
-        unsafe {
-            let body = D2D1_ELLIPSE {
-                point: Vector2 { x: 0.0, y: -15.0 },
-                radiusX: 9.5,
-                radiusY: 13.0,
-            };
-            let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &body, &self.ink_brush);
-            let belly = D2D1_ELLIPSE {
-                point: Vector2 { x: 0.0, y: -13.0 },
-                radiusX: 6.5,
-                radiusY: 10.0,
-            };
-            let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &belly, &self.snow_brush);
-            let head = D2D1_ELLIPSE {
-                point: Vector2 { x: 0.0, y: -31.0 },
-                radiusX: 7.0,
-                radiusY: 6.8,
-            };
-            let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &head, &self.ink_brush);
-            self.fill_circle(-2.8, -32.0, 1.6, &self.snow_brush);
-            self.fill_circle(2.8, -32.0, 1.6, &self.snow_brush);
-            self.fill_circle(-2.8, -32.0, 0.8, &self.ink_brush);
-            self.fill_circle(2.8, -32.0, 0.8, &self.ink_brush);
-            let beak = D2D1_ELLIPSE {
-                point: Vector2 { x: 3.4, y: -29.2 },
-                radiusX: 3.0,
-                radiusY: 1.6,
-            };
-            let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &beak, &self.carrot_brush);
-            for fx in [-4.0f32, 4.0] {
-                let foot = D2D1_ELLIPSE {
-                    point: Vector2 { x: fx, y: -1.2 },
-                    radiusX: 3.0,
-                    radiusY: 1.6,
-                };
-                let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &foot, &self.carrot_brush);
-            }
-        }
-    }
-
-    fn draw_reindeer(&self) {
-        unsafe {
-            let body = D2D1_ELLIPSE {
-                point: Vector2 { x: 0.0, y: -11.0 },
-                radiusX: 9.0,
-                radiusY: 7.0,
-            };
-            let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &body, &self.trunk_brush);
-            for lx in [-6.0f32, -2.0, 3.0, 6.0] {
-                let _ = ID2D1RenderTarget::DrawLine(
-                    &self.ctx,
-                    Vector2 { x: lx, y: -6.0 },
-                    Vector2 { x: lx, y: 0.0 },
-                    &self.trunk_brush,
-                    1.8,
-                    None,
-                );
-            }
-            let head = D2D1_ELLIPSE {
-                point: Vector2 { x: 6.0, y: -24.0 },
-                radiusX: 6.5,
-                radiusY: 6.0,
-            };
-            let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &head, &self.trunk_brush);
-            let snout = D2D1_ELLIPSE {
-                point: Vector2 { x: 10.0, y: -22.0 },
-                radiusX: 3.6,
-                radiusY: 2.6,
-            };
-            let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &snout, &self.trunk_brush);
-            self.fill_circle(13.0, -22.5, 1.6, &self.red_brush);
-            self.fill_circle(7.0, -26.0, 1.0, &self.ink_brush);
-            for (dx, dy) in [(-2.0f32, -5.0f32), (2.0, -5.0)] {
-                let _ = ID2D1RenderTarget::DrawLine(
-                    &self.ctx,
-                    Vector2 { x: 6.0 + dx, y: -29.0 },
-                    Vector2 {
-                        x: 6.0 + dx * 2.0,
-                        y: -37.0 + dy,
-                    },
-                    &self.trunk_brush,
-                    1.5,
-                    None,
-                );
-            }
-            let tail = D2D1_ELLIPSE {
-                point: Vector2 { x: -9.0, y: -14.0 },
-                radiusX: 2.2,
-                radiusY: 2.2,
-            };
-            let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &tail, &self.snow_brush);
-        }
-    }
-
-    fn draw_gingerbread(&self) {
-        unsafe {
-            let body = D2D1_ELLIPSE {
-                point: Vector2 { x: 0.0, y: -13.0 },
-                radiusX: 9.0,
-                radiusY: 10.0,
-            };
-            let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &body, &self.trunk_brush);
-            let head = D2D1_ELLIPSE {
-                point: Vector2 { x: 0.0, y: -27.0 },
-                radiusX: 7.0,
-                radiusY: 6.5,
-            };
-            let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &head, &self.trunk_brush);
-            for (ax, ay) in [(-10.0f32, -16.0f32), (10.0, -16.0)] {
-                let _ = ID2D1RenderTarget::DrawLine(
-                    &self.ctx,
-                    Vector2 { x: 0.0, y: -16.0 },
-                    Vector2 { x: ax, y: ay },
-                    &self.trunk_brush,
-                    4.0,
-                    None,
-                );
-                self.fill_circle(ax, ay, 2.0, &self.snow_brush);
-            }
-            for lx in [-4.0f32, 4.0] {
-                let _ = ID2D1RenderTarget::DrawLine(
-                    &self.ctx,
-                    Vector2 { x: lx, y: -5.0 },
-                    Vector2 { x: lx, y: 0.0 },
-                    &self.trunk_brush,
-                    3.5,
-                    None,
-                );
-            }
-            self.fill_circle(-2.5, -28.5, 1.2, &self.ink_brush);
-            self.fill_circle(2.5, -28.5, 1.2, &self.ink_brush);
-            // Icing smile and buttons.
-            for (bx, by) in [(-3.5f32, -23.5f32), (0.0, -22.0), (3.5, -23.5)] {
-                let e = D2D1_ELLIPSE {
-                    point: Vector2 { x: bx, y: by },
-                    radiusX: 1.0,
-                    radiusY: 1.0,
-                };
-                let _ = ID2D1RenderTarget::FillEllipse(&self.ctx, &e, &self.snow_brush);
-            }
-            for (i, (bx, by)) in [(-2.0f32, -13.0f32), (0.0, -9.0), (2.0, -5.0)]
-                .iter()
-                .enumerate()
-            {
-                let brush = match i % 3 {
-                    0 => &self.gift_red_brush,
-                    1 => &self.bulb_brushes[2],
-                    _ => &self.gift_green_brush,
-                };
-                self.fill_circle(*bx, *by, 1.2, brush);
-            }
-        }
-    }
-
     fn draw_meteors(&self) {
         unsafe {
             for m in &self.meteors {

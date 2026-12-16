@@ -176,10 +176,13 @@ impl SnowField {
                 };
                 if let Some((window, top)) = hit {
                     if f.y + f.radius >= top {
+                        // The default flake count is 500 (half of the original
+                        // 1000), so each landing deposits twice as much snow to
+                        // keep pile growth at the same pace.
                         landings.push(Landing {
                             window,
                             x: f.x,
-                            amount: 0.18 + f.radius * 0.06,
+                            amount: (0.18 + f.radius * 0.06) * 2.0,
                         });
                         *f = Self::make_flake(
                             &mut self.rng,

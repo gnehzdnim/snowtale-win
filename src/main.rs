@@ -82,6 +82,7 @@ struct Args {
     no_update: bool,
     after_update: bool,
     log: bool,
+    show_stats: bool,
     #[cfg(debug_assertions)]
     update_api: Option<String>,
     #[cfg(debug_assertions)]
@@ -91,7 +92,7 @@ struct Args {
 impl Args {
     fn parse() -> Self {
         let mut args = Args {
-            total_flakes: 1000,
+            total_flakes: 500,
             target_fps: 60.0,
             auto_seconds: None,
             small: false,
@@ -102,6 +103,7 @@ impl Args {
             no_update: false,
             after_update: false,
             log: false,
+            show_stats: cfg!(debug_assertions),
             #[cfg(debug_assertions)]
             update_api: None,
             #[cfg(debug_assertions)]
@@ -133,6 +135,8 @@ impl Args {
                 "--no-update" => args.no_update = true,
                 "--after-update" => args.after_update = true,
                 "--log" => args.log = true,
+                "--stats" => args.show_stats = true,
+                "--no-stats" => args.show_stats = false,
                 #[cfg(debug_assertions)]
                 "--update-api" => {
                     if let Some(v) = it.next() {
@@ -158,6 +162,8 @@ struct App {
     log: log::Log,
     surfaces: Vec<Surface>,
     stats: stats::Stats,
+    stats_text: String,
+    show_stats: bool,
     visible: bool,
     tray: tray::Tray,
     timer: HANDLE,
@@ -506,6 +512,8 @@ impl App {
                 log,
                 surfaces,
                 stats: stats::Stats::new(),
+                stats_text: format!("SnowTale PoC — {total_flakes} flakes"),
+                show_stats: args.show_stats,
                 visible: true,
                 tray,
                 timer,
@@ -555,6 +563,10 @@ impl App {
             let flakes: usize = self.surfaces.iter().map(|s| s.flake_count()).sum();
             let balls: usize = self.surfaces.iter().map(|s| s.ball_count()).sum();
             let snow: f32 = self.surfaces.iter().map(|s| s.snow_mass()).sum();
+            self.stats_text = format!(
+                "SnowTale PoC   FPS {:.0}   snow {}   CPU {:.1}%   GPU {:.1}%   MEM {:.0} MB",
+                s.fps, flakes, s.cpu, s.gpu, s.mem_mb
+            );
             self.log.line(&format!(
                 "fps={:.1} cpu={:.1}% mem={:.1}MB gpu3d={:.1}% flakes={} balls={} pile={:.0} visible={} idle={}s",
                 s.fps,
@@ -582,7 +594,12 @@ impl App {
 
         if self.visible {
             for surface in &mut self.surfaces {
-                match surface.draw(dt, !self.clear_only, self.red_debug) {
+                let stats = if self.show_stats {
+                    Some(self.stats_text.as_str())
+                } else {
+                    None
+                };
+                match surface.draw(dt, stats, !self.clear_only, self.red_debug) {
                     Ok(hr) => {
                         if hr != 0 {
                             self.present_anomalies += 1;

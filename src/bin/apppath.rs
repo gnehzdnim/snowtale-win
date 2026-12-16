@@ -73,7 +73,7 @@ fn main() -> Result<()> {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
-            let _ = surface.draw(0.016, draw_content, true);
+            let _ = surface.draw(0.016, Some("apppath test"), draw_content, true);
         }
 
         let _ = DestroyWindow(hwnd);

@@ -42,7 +42,9 @@ cargo run --release --bin snowtale-win -- --small --seconds 30  # 600x400 debug 
 
 Debug flags: `--count N` (flakes, 1–5000), `--fps N` (5–240), `--full` (cover taskbar too),
 `--clear-only`, `--red` (solid red frame), `--no-update` (disable update checks), `--log`
-(write a log file). `--version` logs the build version and exits.
+(write a log file), `--stats` / `--no-stats` (show/hide the top-left stats overlay; Debug
+builds show it by default, Release builds hide it by default). `--version` logs the build
+version and exits.
 
 Logging: Debug builds always append `snowtale.log` next to the exe. Release builds write nothing
 by default; `--log` writes `%LOCALAPPDATA%\SnowTale\snowtale.log` instead. `log::Log` also prints

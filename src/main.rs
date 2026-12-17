@@ -50,7 +50,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetCursorPos, GetSystemMetrics, LoadCursorW, LoadIconW, MessageBoxW,
     PeekMessageW,
     PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
-    SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
+    SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, KillTimer, SetTimer,
+    CS_HREDRAW, CS_VREDRAW,
     HWND_TOPMOST, IDC_ARROW, IDNO, IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION,
     MB_OK, MB_YESNO, MB_YESNOCANCEL, MESSAGEBOX_STYLE, MF_CHECKED, MF_GRAYED, MF_SEPARATOR,
     MF_STRING, MF_UNCHECKED, MONITORINFOF_PRIMARY, MSG, PM_REMOVE, PBT_APMRESUMEAUTOMATIC,
@@ -58,7 +59,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNA, SW_SHOWNORMAL, TPM_NONOTIFY, TPM_RETURNCMD,
     TPM_RIGHTBUTTON,
     WNDCLASSW, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_NCHITTEST, WM_NULL, WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONUP, WM_WTSSESSION_CHANGE,
+    WM_MOUSEMOVE, WM_NCHITTEST, WM_NULL, WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONUP, WM_TIMER, WM_WTSSESSION_CHANGE,
     WTS_SESSION_LOCK, WTS_SESSION_UNLOCK, WS_EX_LAYERED,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     CallNextHookEx, GetMessageW, MSLLHOOKSTRUCT, PostThreadMessageW, SetWindowsHookExW,
@@ -82,6 +83,8 @@ static HOOK_TID: AtomicU32 = AtomicU32::new(0);
 static HOOK_PANEL_RECT: Mutex<Option<(i32, i32, i32, i32)>> = Mutex::new(None);
 static HOOK_PANEL_ACTIVE: AtomicBool = AtomicBool::new(false);
 static HOOK_PANEL_EVENTS: Mutex<Vec<(u8, i32, i32)>> = Mutex::new(Vec::new());
+static TRAY_MENU_OPEN: AtomicBool = AtomicBool::new(false);
+const TRAY_ANIM_TIMER_ID: usize = 0x5354;
 
 struct Args {
     total_flakes: usize,
@@ -1226,6 +1229,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, _wparam: WPARAM, lparam:
             }
             return LRESULT(0);
         }
+        WM_TIMER if _wparam.0 == TRAY_ANIM_TIMER_ID => {
+            with_app(|app| {
+                let _ = app.frame();
+            });
+            return LRESULT(0);
+        }
         WM_HOTKEY => {
             PostQuitMessage(0);
             return LRESULT(0);
@@ -1415,9 +1424,9 @@ unsafe fn add_check_item(menu: windows::Win32::UI::WindowsAndMessaging::HMENU, i
     let _ = AppendMenuW(menu, flags, id, text);
 }
 
-unsafe fn show_tray_menu(hwnd: HWND) {
+unsafe fn build_tray_menu() -> windows::Win32::UI::WindowsAndMessaging::HMENU {
     let Ok(menu) = CreatePopupMenu() else {
-        return;
+        return windows::Win32::UI::WindowsAndMessaging::HMENU::default();
     };
     let (available, busy, progress, target_version, cfg, stats) = with_app(|app| {
         (
@@ -1492,8 +1501,20 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     }
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(menu, MF_STRING, 2, w!("退出 SnowTale"));
-    let _ = SetForegroundWindow(hwnd);
+    menu
+}
 
+unsafe fn show_tray_menu(hwnd: HWND) {
+    if TRAY_MENU_OPEN.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let menu = build_tray_menu();
+    if menu.0.is_null() {
+        TRAY_MENU_OPEN.store(false, Ordering::SeqCst);
+        return;
+    }
+    let _ = SetForegroundWindow(hwnd);
+    let _ = SetTimer(Some(hwnd), TRAY_ANIM_TIMER_ID, 15, None);
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
     let cmd = TrackPopupMenu(
@@ -1505,10 +1526,16 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         hwnd,
         None,
     );
+    let _ = KillTimer(Some(hwnd), TRAY_ANIM_TIMER_ID);
     let _ = DestroyMenu(menu);
     let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+    TRAY_MENU_OPEN.store(false, Ordering::SeqCst);
+    handle_tray_command(hwnd, cmd.0 as usize);
+}
 
-    match cmd.0 {
+unsafe fn handle_tray_command(hwnd: HWND, cmd: usize) {
+    match cmd {
+
         1 => {
             with_app(|app| app.toggle_visible());
         }

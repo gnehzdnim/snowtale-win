@@ -593,6 +593,17 @@ impl WindowTracker {
         }
     }
 
+    pub fn clear_host(&mut self, host: Host) {
+        match host {
+            Host::Ground => self.ground.clear(),
+            Host::Window(_) => {
+                if let Some(p) = self.pile_mut(host) {
+                    p.clear();
+                }
+            }
+        }
+    }
+
     pub fn shake_all(&mut self, rng: &mut Rng) -> Vec<Clump> {
         let mut out = Vec::new();
         for w in &mut self.windows {

@@ -3,6 +3,8 @@
 use crate::windows::{Landing, WindowTracker, GROUND_INDEX};
 
 const TAU: f32 = std::f32::consts::TAU;
+/// Global scaling for how much pile height each landed flake adds.
+const DEPOSIT_SCALE: f32 = 0.7;
 
 /// A tiny deterministic xorshift RNG so the PoC has no external crates.
 pub struct Rng(u64);
@@ -292,7 +294,7 @@ impl SnowField {
                             y: top,
                             // Keep pile growth close to the previous pace for
                             // half the original flake count.
-                            amount: (0.18 + f.size * 0.0353) * 2.0,
+                            amount: (0.18 + f.size * 0.0353) * 2.0 * DEPOSIT_SCALE,
                             sparkle: f.sparkle,
                         });
                         *f = Self::make_flake(

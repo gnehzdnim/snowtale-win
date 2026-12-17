@@ -1147,7 +1147,24 @@ impl Surface {
 
     pub fn spawn_snowman_now(&mut self) {
         let sc = (self.height / 1080.0).clamp(0.8, 2.0);
-        let x = self.width * 0.5;
+        let lo = 80.0_f32.min(self.width * 0.5);
+        let hi = (self.width - 80.0).max(lo + 10.0);
+        let mut x = self.width * 0.5;
+        for _ in 0..16 {
+            let cand = self.festive_rng.range(lo, hi);
+            let ball_near = self
+                .balls
+                .list
+                .iter()
+                .any(|b| !b.falling && (b.x - cand).abs() < 70.0);
+            let tree_near = self.trees.iter().any(|t| {
+                !t.falling && (t.x - cand).abs() < 70.0 * t.scale
+            });
+            if !ball_near && !tree_near {
+                x = cand;
+                break;
+            }
+        }
         self.balls
             .spawn_snowman(&self.tracker, Host::Ground, x, [19.0 * sc, 14.0 * sc, 10.0 * sc]);
     }
@@ -3271,6 +3288,7 @@ impl Surface {
             }
 
             if p.x <= p.end_x {
+                self.tracker.clear_host(p.host);
                 p.falling = true;
                 p.dir = -1.0;
                 p.age = 0.0;
@@ -3312,7 +3330,6 @@ impl Surface {
     fn finish_cleanup(&mut self) {
         self.cleaning = false;
         self.plows.clear();
-        self.tracker.clear_all_snow();
     }
 
     fn buddy_toss_snowball(&mut self, i: usize, target_x: f32) {

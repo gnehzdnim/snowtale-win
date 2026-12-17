@@ -20,6 +20,14 @@ pub struct Consume {
     pub frac: f32,
 }
 
+/// A shattered snowball turning into a mound on its host surface.
+#[derive(Clone, Copy)]
+pub struct Splat {
+    pub host: Host,
+    pub x: f32,
+    pub radius: f32,
+}
+
 pub struct Ball {
     pub id: u32,
     pub x: f32,
@@ -39,7 +47,12 @@ pub struct Ball {
     drag_prev: (f32, f32),
     drag_last: std::time::Instant,
     drag_vel: (f32, f32),
-    dead: bool,
+    pub dead: bool,
+    pub slide_vx: f32,
+    pub burst_on_land: bool,
+    pub shooter: bool,
+    pub shooter_idx: i16,
+    pub drop_start_y: f32,
 }
 
 pub struct Balls {
@@ -49,6 +62,8 @@ pub struct Balls {
     prev_cursor: (f32, f32),
     start_r: f32,
     max_r: f32,
+    splats: Vec<Splat>,
+    snowmen_built: u32,
 }
 
 impl Balls {
@@ -60,6 +75,8 @@ impl Balls {
             prev_cursor: (0.0, 0.0),
             start_r: 6.0 * scale,
             max_r: 24.0 * scale,
+            splats: Vec::new(),
+            snowmen_built: 0,
         }
     }
 
@@ -77,12 +94,12 @@ impl Balls {
 
         // A fast window drag shakes its snow off, taking any balls with it.
         for b in &mut self.list {
-            if b.falling {
+            if b.falling || b.dragging {
                 continue;
             }
             if let Host::Window(h) = b.host {
                 if shaken.contains(&h) {
-                    drop_ball(b, 0.0);
+                    drop_ball(b, 0.0, 0.0);
                 }
             }
         }
@@ -94,14 +111,68 @@ impl Balls {
             self.pick_or_create(cursor, dx_cursor, tracker, consume);
         }
         self.follow_windows(tracker);
+        self.step_sliding(tracker, dt);
         self.mark_snowmen();
         self.list.retain(|b| !b.dead);
+    }
+
+    pub fn take_splats(&mut self) -> Vec<Splat> {
+        std::mem::take(&mut self.splats)
+    }
+
+    pub fn drain_snowmen_built(&mut self) -> u32 {
+        std::mem::take(&mut self.snowmen_built)
+    }
+
+    fn stack_above(&self, id: u32) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut cur = id;
+        while let Some(next) = self.list.iter().find(|b| b.below == Some(cur)) {
+            out.push(next.id);
+            cur = next.id;
+            if out.len() > 8 {
+                break;
+            }
+        }
+        out
+    }
+
+    fn stack_count_from_base(&self, id: u32) -> usize {
+        1 + self.stack_above(id).len()
+    }
+
+    fn shatter(&mut self, i: usize, host: Host) {
+        let b = &mut self.list[i];
+        if b.dead {
+            return;
+        }
+        let x = b.x;
+        let r = b.r;
+        b.dead = true;
+        b.decor = 0;
+        self.splats.push(Splat {
+            host,
+            x,
+            radius: r.max(6.0),
+        });
+        // Any upper balls of the stack poof with it.
+        let above = if let Some(id) = Some(b.id) {
+            id
+        } else {
+            return;
+        };
+        for aid in self.stack_above(above) {
+            if let Some(j) = self.list.iter().position(|o| o.id == aid) {
+                self.list[j].dead = true;
+                self.list[j].decor = 0;
+            }
+        }
     }
 
     fn step_falling(&mut self, tracker: &WindowTracker, dt: f32, height: f32) {
         let n = self.list.len();
         for i in 0..n {
-            if !self.list[i].falling {
+            if !self.list[i].falling || self.list[i].dead {
                 continue;
             }
             {
@@ -110,60 +181,130 @@ impl Balls {
                 b.x += b.vx * dt;
                 b.y += b.vy * dt;
             }
-            let (x, y, r) = {
+            let (x, y, r, prev_y, vy, burst, shooter, drop_start) = {
                 let b = &self.list[i];
-                (b.x, b.y, b.r)
+                (
+                    b.x,
+                    b.y,
+                    b.r,
+                    b.y - b.vy * dt,
+                    b.vy,
+                    b.burst_on_land,
+                    b.shooter,
+                    b.drop_start_y,
+                )
             };
             if y - r > height {
                 self.list[i].dead = true;
                 continue;
             }
 
-            // Land on top of a resting ball -> stack.
-            let mut onto: Option<(u32, f32, f32, f32, Host)> = None;
-            for j in 0..n {
-                if j == i {
+            // Land on top of a resting ball -> stack (up to 3 high).
+            if vy > 0.0 && !burst && !shooter {
+                let prev_bottom = prev_y + r;
+                let mut onto: Option<(u32, f32, f32, f32, Host)> = None;
+                for j in 0..n {
+                    if j == i {
+                        continue;
+                    }
+                    let o = &self.list[j];
+                    if o.falling || o.dead || o.below.is_some() {
+                        continue;
+                    }
+                    if self.stack_count_from_base(o.id) >= 3 {
+                        continue;
+                    }
+                    let top = o.y - o.r;
+                    if (x - o.x).abs() > o.r * 0.9 + r * 0.3 {
+                        continue;
+                    }
+                    if prev_bottom <= top + 2.0 && y + r >= top && y + r <= top + 18.0 {
+                        onto = Some((o.id, o.x, o.y, o.r, o.host));
+                        break;
+                    }
+                }
+                if let Some((id, ox, oy, or, host)) = onto {
+                    let b = &mut self.list[i];
+                    b.falling = false;
+                    b.below = Some(id);
+                    b.vx = 0.0;
+                    b.vy = 0.0;
+                    b.slide_vx = 0.0;
+                    b.stack_dx = (x - ox).clamp(-or * 0.5, or * 0.5);
+                    b.x = ox + b.stack_dx;
+                    b.y = oy - or - r + 2.0;
+                    b.host = host;
                     continue;
                 }
-                let o = &self.list[j];
-                if o.falling || o.dead {
-                    continue;
-                }
-                if (x - o.x).abs() > (o.r + r) * 0.85 {
-                    continue;
-                }
-                let top = o.y - o.r;
-                if y + r >= top - 1.0 && y + r <= top + 12.0 {
-                    onto = Some((o.id, o.x, o.y, o.r, o.host));
-                    break;
-                }
-            }
-            if let Some((id, ox, oy, or, host)) = onto {
-                let b = &mut self.list[i];
-                b.falling = false;
-                b.below = Some(id);
-                b.vx = 0.0;
-                b.vy = 0.0;
-                b.stack_dx = (x - ox).clamp(-or * 0.5, or * 0.5);
-                b.x = ox + b.stack_dx;
-                b.y = oy - or - r + 2.0;
-                b.host = host;
-                continue;
             }
 
             // Land on a snow surface.
-            if let Some((idx, top)) = tracker.surface_at(x, y) {
-                if y + r >= top {
-                    let host = tracker.host_for_index(idx);
-                    let b = &mut self.list[i];
-                    b.falling = false;
-                    b.vx = 0.0;
-                    b.vy = 0.0;
-                    b.below = None;
-                    b.y = top - r + 1.5;
-                    b.host = host;
-                    b.host_x = tracker.pile(host).map(|p| p.min_x).unwrap_or(0.0);
+            let prev_bottom = prev_y + r;
+            if vy > 0.0 {
+                if let Some((idx, top)) = tracker.surface_at(x, prev_bottom) {
+                    if y + r >= top {
+                        let host = tracker.host_for_index(idx);
+                        let fall_dist = drop_start - (top - r);
+                        let hard = burst
+                            || shooter
+                            || matches!(host, Host::Ground)
+                            || fall_dist > 95.0
+                            || vy > 430.0;
+                        if hard {
+                            self.shatter(i, host);
+                        } else {
+                            let b = &mut self.list[i];
+                            b.falling = false;
+                            b.vy = 0.0;
+                            b.slide_vx = (b.vx * 0.42).clamp(-170.0, 170.0);
+                            b.vx = 0.0;
+                            b.below = None;
+                            b.y = top - r + 1.5;
+                            b.host = host;
+                            b.host_x = tracker.pile(host).map(|p| p.min_x).unwrap_or(0.0);
+                        }
+                    }
                 }
+            }
+        }
+    }
+
+    fn step_sliding(&mut self, tracker: &WindowTracker, dt: f32) {
+        for i in 0..self.list.len() {
+            let b = &self.list[i];
+            if b.falling || b.dragging || b.below.is_some() || b.dead {
+                continue;
+            }
+            if b.slide_vx.abs() <= 2.0 {
+                if self.list[i].slide_vx != 0.0 {
+                    self.list[i].slide_vx = 0.0;
+                }
+                continue;
+            }
+            let host = b.host;
+            let mut x = b.x + b.slide_vx * dt;
+            let mut slide = b.slide_vx * (1.0 - 6.5 * dt).max(0.0);
+            if let Some(p) = tracker.pile(host) {
+                if matches!(host, Host::Window(_)) && (x < p.min_x || x > p.min_x + p.width) {
+                    let b = &mut self.list[i];
+                    x = x.clamp(p.min_x - 2.0, p.min_x + p.width + 2.0);
+                    b.x = x;
+                    b.slide_vx = 0.0;
+                    b.falling = true;
+                    b.vx = slide;
+                    b.vy = 5.0;
+                    b.drop_start_y = b.y;
+                    continue;
+                }
+                let top = p.top_y - p.height_at(x);
+                let b = &mut self.list[i];
+                b.x = x;
+                b.y = top - b.r + 1.5;
+                b.slide_vx = slide;
+            } else {
+                self.list[i].slide_vx = 0.0;
+                slide = 0.0;
+                let _ = slide;
             }
         }
     }
@@ -236,6 +377,13 @@ impl Balls {
         self.list.iter().any(|b| b.dragging)
     }
 
+    pub fn cancel_drag(&mut self) {
+        self.active = None;
+        for b in &mut self.list {
+            b.dragging = false;
+        }
+    }
+
     /// Grab the topmost visible ball under the cursor. Returns true when the
     /// click was consumed by a ball.
     pub fn grab(&mut self, pos: (f32, f32)) -> bool {
@@ -259,53 +407,74 @@ impl Balls {
         let Some(i) = best else { return false };
         let id = self.list[i].id;
 
-        // Grabbing an upper ball unstacks everything above it.
-        if self.list[i].below.is_some() {
-            let mut todo = vec![id];
-            while let Some(cur) = todo.pop() {
-                let above: Vec<u32> = self
-                    .list
-                    .iter()
-                    .filter(|b| b.below == Some(cur))
-                    .map(|b| b.id)
-                    .collect();
-                for aid in above {
-                    if let Some(j) = self.list.iter().position(|b| b.id == aid) {
-                        let b = &mut self.list[j];
-                        b.below = None;
-                        b.falling = true;
-                        b.dragging = false;
-                        b.vx = 0.0;
-                        b.vy = 25.0;
-                    }
-                    todo.push(aid);
+        if self.list[i].below.is_none() && !self.stack_above(id).is_empty() {
+            // Grabbing the base of a snowman moves the whole stack together.
+            let mut ids = vec![id];
+            ids.extend(self.stack_above(id));
+            let now = std::time::Instant::now();
+            for sid in ids {
+                if let Some(b) = self.list.iter_mut().find(|b| b.id == sid) {
+                    b.dragging = true;
+                    b.falling = false;
+                    b.active_reset();
+                    b.drag_off = (b.x - pos.0, b.y - pos.1);
+                    b.drag_prev = pos;
+                    b.drag_last = now;
+                    b.drag_vel = (0.0, 0.0);
+                    b.slide_vx = 0.0;
                 }
             }
-            self.list[i].below = None;
+            self.active = None;
+            return true;
         }
 
+        // Grabbing an upper ball unstacks everything above it.
+        if self.list[i].below.is_some() {
+            let above = self.stack_above(id);
+            for aid in above {
+                if let Some(j) = self.list.iter().position(|b| b.id == aid) {
+                    let b = &mut self.list[j];
+                    b.below = None;
+                    b.falling = true;
+                    b.dragging = false;
+                    b.vx = 0.0;
+                    b.vy = 25.0;
+                    b.drop_start_y = b.y;
+                }
+            }
+            for j in 0..self.list.len() {
+                if self.list[j].below == Some(id) || self.list[j].id == id {
+                    self.list[j].below = None;
+                    self.list[j].decor = 0;
+                }
+            }
+        }
+
+        let now = std::time::Instant::now();
         let b = &mut self.list[i];
         b.dragging = true;
         b.falling = false;
+        b.slide_vx = 0.0;
         b.drag_off = (b.x - pos.0, b.y - pos.1);
         b.drag_prev = pos;
-        b.drag_last = std::time::Instant::now();
+        b.drag_last = now;
         b.drag_vel = (0.0, 0.0);
         self.active = None;
         true
     }
 
     pub fn drag_to(&mut self, pos: (f32, f32)) {
+        let now = std::time::Instant::now();
         for b in &mut self.list {
             if !b.dragging {
                 continue;
             }
-            let now = std::time::Instant::now();
             let dt = now.duration_since(b.drag_last).as_secs_f32().max(0.001);
-            b.drag_vel = (
-                (pos.0 - b.drag_prev.0) / dt,
-                (pos.1 - b.drag_prev.1) / dt,
-            );
+            let vx = (pos.0 - b.drag_prev.0) / dt;
+            let vy = (pos.1 - b.drag_prev.1) / dt;
+            let blend = 1.0 - 0.7f32.powf(dt * 60.0);
+            b.drag_vel.0 += (vx - b.drag_vel.0) * blend;
+            b.drag_vel.1 += (vy - b.drag_vel.1) * blend;
             b.drag_prev = pos;
             b.drag_last = now;
             b.x = pos.0 + b.drag_off.0;
@@ -323,8 +492,10 @@ impl Balls {
             b.dragging = false;
             b.falling = true;
             b.below = None;
+            b.slide_vx = 0.0;
             b.vx = (b.drag_vel.0 * 0.5).clamp(-600.0, 600.0);
             b.vy = (b.drag_vel.1 * 0.5).clamp(-400.0, 400.0);
+            b.drop_start_y = b.y;
             any = true;
         }
         any
@@ -333,6 +504,138 @@ impl Balls {
     pub fn grow(&mut self, id: u32, collected: f32) {
         if let Some(b) = self.list.iter_mut().find(|b| b.id == id) {
             b.r = grow_radius(b.r, collected, self.max_r);
+        }
+    }
+
+    /// Spawn a snowball thrown by a buddy or fired from the snowball cannon.
+    pub fn spawn_projectile(&mut self, x: f32, y: f32, r: f32, vx: f32, vy: f32, shooter: bool, shooter_idx: i16) {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.list.push(Ball {
+            id,
+            x,
+            y,
+            r,
+            host: Host::Ground,
+            falling: true,
+            vx,
+            vy,
+            below: None,
+            host_x: 0.0,
+            stack_dx: 0.0,
+            decor: 0,
+            dragging: false,
+            drag_off: (0.0, 0.0),
+            drag_prev: (0.0, 0.0),
+            drag_last: std::time::Instant::now(),
+            drag_vel: (0.0, 0.0),
+            dead: false,
+            slide_vx: 0.0,
+            burst_on_land: true,
+            shooter,
+            shooter_idx,
+            drop_start_y: y,
+        });
+        self.trim_balls();
+    }
+
+    /// A buddy builds a three-ball snowman directly on a surface.
+    pub fn spawn_snowman(
+        &mut self,
+        tracker: &WindowTracker,
+        host: Host,
+        x: f32,
+        radii: [f32; 3],
+    ) {
+        let Some(pile) = tracker.pile(host) else {
+            return;
+        };
+        let mut y = pile.top_y - pile.height_at(x);
+        let mut below = None;
+        let mut prev: Option<(f32, f32)> = None;
+        for r in radii {
+            let cy = match prev {
+                None => y - r + 1.5,
+                Some((py, pr)) => py - pr - r + 2.0,
+            };
+            let id = self.next_id;
+            self.next_id += 1;
+            self.list.push(Ball {
+                id,
+                x,
+                y: cy,
+                r,
+                host,
+                falling: false,
+                vx: 0.0,
+                vy: 0.0,
+                below,
+                host_x: pile.min_x,
+                stack_dx: 0.0,
+                decor: 0,
+                dragging: false,
+                drag_off: (0.0, 0.0),
+                drag_prev: (0.0, 0.0),
+                drag_last: std::time::Instant::now(),
+                drag_vel: (0.0, 0.0),
+                dead: false,
+                slide_vx: 0.0,
+                burst_on_land: false,
+                shooter: false,
+                shooter_idx: -1,
+                drop_start_y: cy,
+            });
+            below = Some(id);
+            prev = Some((cy, r));
+        }
+        y = 0.0;
+        let _ = y;
+        self.mark_snowmen();
+    }
+
+    pub fn remove(&mut self, id: u32) {
+        for b in &mut self.list {
+            if b.id == id {
+                b.dead = true;
+            }
+        }
+    }
+
+    pub fn remove_on_host_in_range(&mut self, host: Host, x0: f32, x1: f32) -> usize {
+        let mut removed = 0;
+        for b in &mut self.list {
+            if !b.dead && !b.falling && !b.dragging && b.host == host && b.x >= x0 && b.x <= x1 {
+                b.dead = true;
+                b.decor = 0;
+                removed += 1;
+            }
+        }
+        // Upper balls of a shattered stack go with their base.
+        let dead_ids: Vec<u32> = self
+            .list
+            .iter()
+            .filter(|b| b.dead)
+            .filter_map(|b| b.below)
+            .collect();
+        for id in dead_ids {
+            if let Some(b) = self.list.iter_mut().find(|b| b.id == id) {
+                b.dead = true;
+            }
+        }
+        removed
+    }
+
+    fn trim_balls(&mut self) {
+        while self.list.len() > MAX_BALLS {
+            if let Some(pos) = self
+                .list
+                .iter()
+                .position(|b| !b.falling && !b.dragging && b.decor == 0)
+            {
+                self.list.remove(pos);
+            } else {
+                break;
+            }
         }
     }
 
@@ -348,7 +651,11 @@ impl Balls {
             self.active = None;
             return;
         };
-        if self.list[ai].falling || self.list[ai].below.is_some() || self.list[ai].dragging {
+        if self.list[ai].falling
+            || self.list[ai].below.is_some()
+            || self.list[ai].dragging
+            || self.list[ai].dead
+        {
             self.active = None;
             return;
         }
@@ -397,8 +704,10 @@ impl Balls {
             b.x = if dir < 0.0 { min_x - 2.0 } else { max_x + 2.0 };
             b.falling = true;
             b.below = None;
+            b.slide_vx = 0.0;
             b.vx = (dx_cursor * 20.0).clamp(-220.0, 220.0) + dir * 45.0;
             b.vy = 8.0;
+            b.drop_start_y = b.y;
             self.active = None;
         }
     }
@@ -421,7 +730,7 @@ impl Balls {
 
         let mut nearest: Option<(usize, f32)> = None;
         for (i, b) in self.list.iter().enumerate() {
-            if b.falling || b.below.is_some() || b.host != host {
+            if b.falling || b.below.is_some() || b.host != host || b.dead {
                 continue;
             }
             let d = (b.x - cursor.0).abs();
@@ -459,30 +768,27 @@ impl Balls {
             drag_last: std::time::Instant::now(),
             drag_vel: (0.0, 0.0),
             dead: false,
+            slide_vx: 0.0,
+            burst_on_land: false,
+            shooter: false,
+            shooter_idx: -1,
+            drop_start_y: top - r + 1.5,
         });
         self.active = Some(id);
         let _ = consume;
 
-        if self.list.len() > MAX_BALLS {
-            // Drop the oldest ball that is not part of a stack.
-            if let Some(pos) = self
-                .list
-                .iter()
-                .position(|b| b.below.is_none() && !b.falling)
-            {
-                self.list.remove(pos);
-            }
-        }
+        trim_balls_list(&mut self.list);
     }
 
     fn mark_snowmen(&mut self) {
+        let old: Vec<u8> = self.list.iter().map(|b| b.decor).collect();
         for b in &mut self.list {
             b.decor = 0;
         }
         let index: HashMap<u32, usize> =
             self.list.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
         for i in 0..self.list.len() {
-            if self.list[i].below.is_some() || self.list[i].falling {
+            if self.list[i].below.is_some() || self.list[i].falling || self.list[i].dead {
                 continue;
             }
             let mut chain = vec![self.list[i].id];
@@ -502,6 +808,9 @@ impl Balls {
                     self.list[j].decor = 2;
                 }
                 if let Some(&j) = index.get(&chain[2]) {
+                    if old.get(j).copied() != Some(1) {
+                        self.snowmen_built += 1;
+                    }
                     self.list[j].decor = 1;
                 }
             }
@@ -509,11 +818,34 @@ impl Balls {
     }
 }
 
-fn drop_ball(b: &mut Ball, vx: f32) {
+impl Ball {
+    fn active_reset(&mut self) {
+        self.below = None;
+        self.burst_on_land = false;
+        self.shooter = false;
+    }
+}
+
+fn trim_balls_list(list: &mut Vec<Ball>) {
+    while list.len() > MAX_BALLS {
+        if let Some(pos) = list
+            .iter()
+            .position(|b| !b.falling && !b.dragging && b.decor == 0)
+        {
+            list.remove(pos);
+        } else {
+            break;
+        }
+    }
+}
+
+fn drop_ball(b: &mut Ball, vx: f32, vy: f32) {
     b.falling = true;
     b.below = None;
+    b.slide_vx = 0.0;
     b.vx = vx;
-    b.vy = 20.0;
+    b.vy = vy.max(20.0);
+    b.drop_start_y = b.y;
 }
 
 fn push_ahead(list: &mut [Ball], ai: usize, old_x: f32, dir: f32, bounds: (f32, f32)) {
@@ -550,6 +882,7 @@ fn push_ahead(list: &mut [Ball], ai: usize, old_x: f32, dir: f32, bounds: (f32, 
             o.below = None;
             o.vx = dir * 140.0;
             o.vy = 25.0;
+            o.drop_start_y = o.y;
             break;
         }
         list[j].x = need;

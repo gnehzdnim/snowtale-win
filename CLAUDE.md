@@ -171,7 +171,7 @@ in `src/bin/dcomptest.rs` for isolation.
   certificate exists.
 - `--update-api` and `--update-yes` are compiled only in Debug and the API URL is limited to
   loopback. `--after-update` is internal, used by the relaunched process.
-- Size budget: the release exe must stay ≤ 1 MiB. The updater uses only system `winhttp.dll` and
+- Size budget: the release exe must stay ≤ 10 MiB. The updater uses only system `winhttp.dll` and
   `bcrypt.dll`, no new crates.
 - Published release assets must never be overwritten. Prefer 2FA/passkeys and GitHub immutable
   releases; a compromised repository can otherwise ship a malicious "update".

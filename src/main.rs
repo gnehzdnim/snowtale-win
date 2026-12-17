@@ -8,6 +8,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![allow(non_snake_case, unsafe_op_in_unsafe_fn)]
 
+use snowtale_win::config::{self, Config, DailyStats};
 use snowtale_win::render::{Gfx, Surface};
 use snowtale_win::{log, single_instance, stats, tray, update};
 
@@ -27,6 +28,13 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
 };
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ,
+};
+use windows::Win32::System::RemoteDesktop::{
+    WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
+};
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::{
     CreateWaitableTimerExW, GetCurrentThreadId, SetWaitableTimer, WaitForSingleObject,
@@ -44,12 +52,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
     SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
     HWND_TOPMOST, IDC_ARROW, IDNO, IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION,
-    MB_OK, MB_YESNO, MB_YESNOCANCEL, MESSAGEBOX_STYLE, MF_GRAYED, MF_SEPARATOR, MF_STRING,
-    MONITORINFOF_PRIMARY, MSG, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
+    MB_OK, MB_YESNO, MB_YESNOCANCEL, MESSAGEBOX_STYLE, MF_CHECKED, MF_GRAYED, MF_SEPARATOR,
+    MF_STRING, MF_UNCHECKED, MONITORINFOF_PRIMARY, MSG, PM_REMOVE, PBT_APMRESUMEAUTOMATIC,
+    PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNA, SW_SHOWNORMAL, TPM_NONOTIFY, TPM_RETURNCMD,
     TPM_RIGHTBUTTON,
     WNDCLASSW, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_NCHITTEST, WM_NULL, WM_QUIT, WM_RBUTTONUP, WS_EX_LAYERED,
+    WM_MOUSEMOVE, WM_NCHITTEST, WM_NULL, WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONUP, WM_WTSSESSION_CHANGE,
+    WTS_SESSION_LOCK, WTS_SESSION_UNLOCK, WS_EX_LAYERED,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     CallNextHookEx, GetMessageW, MSLLHOOKSTRUCT, PostThreadMessageW, SetWindowsHookExW,
     UnhookWindowsHookEx, WH_MOUSE_LL,
@@ -69,9 +79,13 @@ static HOOK_GRAB: AtomicBool = AtomicBool::new(false);
 static HOOK_RELEASE: AtomicBool = AtomicBool::new(false);
 static HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
 static HOOK_TID: AtomicU32 = AtomicU32::new(0);
+static HOOK_PANEL_RECT: Mutex<Option<(i32, i32, i32, i32)>> = Mutex::new(None);
+static HOOK_PANEL_ACTIVE: AtomicBool = AtomicBool::new(false);
+static HOOK_PANEL_EVENTS: Mutex<Vec<(u8, i32, i32)>> = Mutex::new(Vec::new());
 
 struct Args {
     total_flakes: usize,
+    count_given: bool,
     target_fps: f32,
     auto_seconds: Option<f32>,
     small: bool,
@@ -83,6 +97,7 @@ struct Args {
     after_update: bool,
     log: bool,
     show_stats: bool,
+    panel: bool,
     #[cfg(debug_assertions)]
     update_api: Option<String>,
     #[cfg(debug_assertions)]
@@ -93,6 +108,7 @@ impl Args {
     fn parse() -> Self {
         let mut args = Args {
             total_flakes: 500,
+            count_given: false,
             target_fps: 60.0,
             auto_seconds: None,
             small: false,
@@ -104,6 +120,7 @@ impl Args {
             after_update: false,
             log: false,
             show_stats: cfg!(debug_assertions),
+            panel: false,
             #[cfg(debug_assertions)]
             update_api: None,
             #[cfg(debug_assertions)]
@@ -120,6 +137,7 @@ impl Args {
                 "--count" => {
                     if let Some(v) = it.next().and_then(|v| v.parse::<usize>().ok()) {
                         args.total_flakes = v.clamp(1, 5000);
+                        args.count_given = true;
                     }
                 }
                 "--fps" => {
@@ -137,6 +155,7 @@ impl Args {
                 "--log" => args.log = true,
                 "--stats" => args.show_stats = true,
                 "--no-stats" => args.show_stats = false,
+                "--panel" => args.panel = true,
                 #[cfg(debug_assertions)]
                 "--update-api" => {
                     if let Some(v) = it.next() {
@@ -192,6 +211,13 @@ struct App {
     after_update_notified: bool,
     cleanup_done: bool,
     original_args: Vec<OsString>,
+    config: Config,
+    saved_stats: DailyStats,
+    today: String,
+    stats_dirty: bool,
+    last_stats_save: Instant,
+    paused_external: bool,
+    screen_locked: bool,
 }
 
 thread_local! {
@@ -272,6 +298,10 @@ fn open_url(url: &str) {
     }
 }
 
+fn open_folder(path: &std::path::Path) {
+    open_url(&path.to_string_lossy());
+}
+
 fn handle_update_action(hwnd: HWND, action: UpdateAction) {
     match action {
         UpdateAction::Prompt(info) => {
@@ -310,6 +340,17 @@ impl App {
     fn new(args: Args, log_enabled: bool) -> windows::core::Result<Self> {
         let mut log = log::Log::new(log_enabled);
         update::install::cleanup_stale(&update::updates_dir());
+        let today = config::today_key();
+        let mut app_cfg = config::load_config();
+        if args.count_given {
+            app_cfg.snow_count = args.total_flakes;
+        }
+        let saved_stats = config::load_stats(&today);
+        let base_count = if app_cfg.save_battery {
+            app_cfg.snow_count.min(140)
+        } else {
+            app_cfg.snow_count
+        };
         unsafe {
             let hinstance = windows::Win32::System::LibraryLoader::GetModuleHandleW(None::<&PCWSTR>)?
                 .into();
@@ -404,7 +445,7 @@ impl App {
                 let width = rect.right - rect.left;
                 let height = rect.bottom - rect.top;
                 let area = (width as f64) * (height as f64);
-                let flakes = ((args.total_flakes as f64) * area / total_area)
+                let flakes = ((base_count as f64) * area / total_area)
                     .round()
                     .max(50.0) as usize;
 
@@ -431,7 +472,9 @@ impl App {
 
             let mut surfaces = Vec::new();
             for (hwnd, rect, flakes, i, primary) in created {
-                let surface = Surface::new(&gfx, hwnd, rect, flakes, 0x5EED + i as u64)?;
+                let mut mcfg = app_cfg.clone();
+                mcfg.snow_count = flakes;
+                let surface = Surface::new_with_config(&gfx, hwnd, rect, 0x5EED + i as u64, &mcfg)?;
                 log.line(&format!(
                     "monitor {i}: {}x{} at ({},{}) primary={} flakes={} hwnd={:?}",
                     rect.right - rect.left,
@@ -443,6 +486,12 @@ impl App {
                     hwnd
                 ));
                 surfaces.push(surface);
+            }
+
+            if args.panel {
+                if let Some(s) = surfaces.first_mut() {
+                    s.toggle_panel();
+                }
             }
 
             // Emergency exit: Ctrl+Alt+Q. Always available even if the overlay
@@ -457,6 +506,7 @@ impl App {
             }
 
             let tray = tray::Tray::new(surfaces[0].hwnd, app_icon);
+            let _ = WTSRegisterSessionNotification(surfaces[0].hwnd, NOTIFY_FOR_THIS_SESSION);
             let timer = CreateWaitableTimerExW(
                 None,
                 PCWSTR::null(),
@@ -542,6 +592,13 @@ impl App {
                 after_update_notified: false,
                 cleanup_done: false,
                 original_args,
+                config: app_cfg,
+                saved_stats,
+                today,
+                stats_dirty: false,
+                last_stats_save: Instant::now(),
+                paused_external: false,
+                screen_locked: false,
             })
         }
     }
@@ -590,7 +647,27 @@ impl App {
             }
         }
 
+        if self.paused_external || self.screen_locked {
+            self.wait_until(now + Duration::from_millis(50));
+            return true;
+        }
+
+        let today = config::today_key();
+        if today != self.today {
+            self.today = today.clone();
+            self.saved_stats.roll_day(&today);
+            self.stats_dirty = true;
+        }
+
         self.process_hook();
+
+        if let Some(s) = self.surfaces.first_mut() {
+            s.set_panel_stats(
+                self.saved_stats.flakes_today,
+                self.saved_stats.snowmen_built,
+                self.saved_stats.plow_trips,
+            );
+        }
 
         if self.visible {
             for surface in &mut self.surfaces {
@@ -616,6 +693,33 @@ impl App {
                     }
                 }
             }
+        }
+
+        let mut landed = 0u32;
+        let mut snowmen = 0u32;
+        let mut sweeps = 0u32;
+        for s in &mut self.surfaces {
+            let (a, b, c) = s.take_events();
+            landed += a;
+            snowmen += b;
+            sweeps += c;
+        }
+        if landed > 0 {
+            self.saved_stats.add_flakes(&self.today, landed);
+            self.stats_dirty = true;
+        }
+        for _ in 0..snowmen {
+            self.saved_stats.add_snowman(&self.today);
+            self.stats_dirty = true;
+        }
+        for _ in 0..sweeps {
+            self.saved_stats.add_plow_trip(&self.today);
+            self.stats_dirty = true;
+        }
+        if self.stats_dirty && now.duration_since(self.last_stats_save) >= Duration::from_millis(2500) {
+            config::save_stats(&self.saved_stats);
+            self.last_stats_save = now;
+            self.stats_dirty = false;
         }
 
         self.update_hook_snapshot();
@@ -647,7 +751,7 @@ impl App {
 
     fn update_effective_fps(&mut self) {
         let idle = idle_seconds();
-        self.effective_fps = if !self.visible {
+        self.effective_fps = if !self.visible || self.config.save_battery {
             30.0
         } else if idle >= 300 {
             15.0
@@ -656,6 +760,15 @@ impl App {
         } else {
             self.target_fps
         };
+    }
+
+    fn apply_config(&mut self) {
+        self.config.clamp();
+        for s in &mut self.surfaces {
+            s.apply_config(&self.config);
+        }
+        config::save_config(&self.config);
+        self.update_effective_fps();
     }
 
     fn reassert_topmost(&mut self) {
@@ -715,10 +828,10 @@ impl App {
                 if s.claim_gift(local) {
                     return true;
                 }
-                if s.tap_tree(local) {
+                if s.grab_buddy(local) {
                     return true;
                 }
-                if s.grab_buddy(local) {
+                if s.grab_tree(local) {
                     return true;
                 }
             }
@@ -760,7 +873,31 @@ impl App {
             HOOK_GRAB.store(false, Ordering::SeqCst);
             HOOK_RELEASE.store(false, Ordering::SeqCst);
             HOOK_ACTIVE.store(false, Ordering::SeqCst);
+            HOOK_PANEL_ACTIVE.store(false, Ordering::SeqCst);
+            if let Ok(mut q) = HOOK_PANEL_EVENTS.lock() {
+                q.clear();
+            }
             return;
+        }
+        let panel_events: Vec<(u8, i32, i32)> = HOOK_PANEL_EVENTS
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default();
+        if !panel_events.is_empty() {
+            if let Some(s) = self.surfaces.first_mut() {
+                let (left, top) = (s.rect.left, s.rect.top);
+                for (kind, x, y) in panel_events {
+                    s.panel_mouse(kind, (x - left) as f32, (y - top) as f32);
+                }
+            }
+            if let Some(cfg) = self.surfaces.first_mut().and_then(|s| s.take_panel_config()) {
+                self.config = cfg;
+                for s in &mut self.surfaces {
+                    s.apply_config(&self.config);
+                }
+                config::save_config(&self.config);
+                self.update_effective_fps();
+            }
         }
         if HOOK_GRAB.swap(false, Ordering::SeqCst) {
             let pos = HOOK_POS.lock().map(|p| *p).unwrap_or((0, 0));
@@ -793,6 +930,17 @@ impl App {
         }
         if let Ok(mut guard) = HOOK_BALLS.lock() {
             *guard = balls;
+        }
+        let panel_rect = if self.visible {
+            self.surfaces
+                .first()
+                .filter(|s| s.panel_is_open())
+                .map(|s| s.panel_rect_screen())
+        } else {
+            None
+        };
+        if let Ok(mut guard) = HOOK_PANEL_RECT.lock() {
+            *guard = panel_rect;
         }
     }
 
@@ -1033,6 +1181,7 @@ impl App {
     fn shutdown(&mut self) {
         update::cancel();
         self.log.line("shutting down");
+        config::save_stats(&self.saved_stats);
         if let Some(thread) = self.hook_thread.take() {
             let mut tid = HOOK_TID.load(Ordering::SeqCst);
             for _ in 0..100 {
@@ -1081,6 +1230,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, _wparam: WPARAM, lparam:
             PostQuitMessage(0);
             return LRESULT(0);
         }
+        WM_POWERBROADCAST => {
+            let event = _wparam.0 as u32;
+            if event == PBT_APMSUSPEND {
+                with_app(|app| app.paused_external = true);
+            } else if event == PBT_APMRESUMEAUTOMATIC || event == PBT_APMRESUMESUSPEND {
+                with_app(|app| app.paused_external = false);
+            }
+            return LRESULT(1);
+        }
+        WM_WTSSESSION_CHANGE => {
+            let event = _wparam.0 as u32;
+            if event == WTS_SESSION_LOCK {
+                with_app(|app| app.screen_locked = true);
+            } else if event == WTS_SESSION_UNLOCK {
+                with_app(|app| app.screen_locked = false);
+            }
+            return LRESULT(0);
+        }
         WM_DESTROY => {
             PostQuitMessage(0);
             return LRESULT(0);
@@ -1100,8 +1267,24 @@ unsafe extern "system" fn hook_cb(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
     if code >= 0 {
         let msg = wparam.0 as u32;
         let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+        let panel_rect = HOOK_PANEL_RECT.lock().ok().and_then(|r| *r);
         match msg {
             WM_LBUTTONDOWN => {
+                if let Some((l, t, r, b)) = panel_rect {
+                    let x = info.pt.x;
+                    let y = info.pt.y;
+                    if x >= l && x <= r && y >= t && y <= b {
+                        if let Ok(mut q) = HOOK_PANEL_EVENTS.lock() {
+                            q.push((1, x, y));
+                        }
+                        HOOK_PANEL_ACTIVE.store(true, Ordering::SeqCst);
+                        return LRESULT(1);
+                    } else {
+                        if let Ok(mut q) = HOOK_PANEL_EVENTS.lock() {
+                            q.push((3, x, y));
+                        }
+                    }
+                }
                 let over_ball = HOOK_BALLS
                     .lock()
                     .map(|balls| {
@@ -1122,7 +1305,20 @@ unsafe extern "system" fn hook_cb(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
                     return LRESULT(1);
                 }
             }
+            WM_MOUSEMOVE => {
+                if HOOK_PANEL_ACTIVE.load(Ordering::SeqCst) && panel_rect.is_some() {
+                    if let Ok(mut q) = HOOK_PANEL_EVENTS.lock() {
+                        q.push((0, info.pt.x, info.pt.y));
+                    }
+                }
+            }
             WM_LBUTTONUP => {
+                if HOOK_PANEL_ACTIVE.swap(false, Ordering::SeqCst) {
+                    if let Ok(mut q) = HOOK_PANEL_EVENTS.lock() {
+                        q.push((2, info.pt.x, info.pt.y));
+                    }
+                    return LRESULT(1);
+                }
                 if HOOK_ACTIVE.load(Ordering::SeqCst) || HOOK_GRAB.load(Ordering::SeqCst) {
                     if let Ok(mut p) = HOOK_POS.lock() {
                         *p = (info.pt.x, info.pt.y);
@@ -1159,32 +1355,117 @@ fn spawn_mouse_hook() -> JoinHandle<()> {
     })
 }
 
+const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+const RUN_NAME: PCWSTR = w!("SnowTale");
+
+fn autostart_enabled() -> bool {
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, None, KEY_QUERY_VALUE, &mut hkey).0 != 0 {
+            return false;
+        }
+        let mut ty = windows::Win32::System::Registry::REG_VALUE_TYPE(0);
+        let mut len = 0u32;
+        let ok = RegQueryValueExW(
+            hkey,
+            RUN_NAME,
+            None,
+            Some(&mut ty),
+            None,
+            Some(&mut len),
+        )
+        .0 == 0;
+        let _ = RegCloseKey(hkey);
+        ok && len > 0
+    }
+}
+
+fn set_autostart(on: bool) {
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            RUN_KEY,
+            None,
+            KEY_QUERY_VALUE | KEY_SET_VALUE,
+            &mut hkey,
+        )
+        .0 != 0
+        {
+            return;
+        }
+        if on {
+            let exe = config::exe_path_for_autostart();
+            let quoted = format!("\"{}\"", exe.display());
+            let wide: Vec<u16> = quoted.encode_utf16().chain(std::iter::once(0)).collect();
+            let bytes = std::slice::from_raw_parts(
+                wide.as_ptr() as *const u8,
+                wide.len() * 2,
+            );
+            let _ = RegSetValueExW(hkey, RUN_NAME, None, REG_SZ, Some(bytes));
+        } else {
+            let _ = RegDeleteValueW(hkey, RUN_NAME);
+        }
+        let _ = RegCloseKey(hkey);
+    }
+}
+
+unsafe fn add_check_item(menu: windows::Win32::UI::WindowsAndMessaging::HMENU, id: usize, checked: bool, text: PCWSTR) {
+    let flags = MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED };
+    let _ = AppendMenuW(menu, flags, id, text);
+}
+
 unsafe fn show_tray_menu(hwnd: HWND) {
     let Ok(menu) = CreatePopupMenu() else {
         return;
     };
-    let (available, busy, progress, target_version) = with_app(|app| {
+    let (available, busy, progress, target_version, cfg, stats) = with_app(|app| {
         (
             app.update_available.clone(),
             app.update_busy,
             app.update_progress,
             app.update_version.clone(),
+            app.config.clone(),
+            app.saved_stats.clone(),
         )
     })
-    .unwrap_or((None, false, None, None));
+    .unwrap_or((
+        None,
+        false,
+        None,
+        None,
+        Config::default(),
+        DailyStats::default(),
+    ));
 
-    let version_label: Vec<u16> = format!("SnowTale v{}", update::VERSION)
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let _ = AppendMenuW(
-        menu,
-        MF_STRING | MF_GRAYED,
-        0,
-        PCWSTR(version_label.as_ptr()),
-    );
+    let version_label: Vec<u16> = format!(
+        "SnowTale v{}   今日落雪 {} · 雪人 {} · 铲雪 {}",
+        update::VERSION, stats.flakes_today, stats.snowmen_built, stats.plow_trips
+    )
+    .encode_utf16()
+    .chain(std::iter::once(0))
+    .collect();
+    let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(version_label.as_ptr()));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(menu, MF_STRING, 1, w!("暂停 / 继续"));
+    let _ = AppendMenuW(menu, MF_STRING, 5, w!("设置面板"));
+    let _ = AppendMenuW(menu, MF_STRING, 10, w!("立即铲雪"));
+    let _ = AppendMenuW(menu, MF_STRING, 11, w!("摇落积雪"));
+    let _ = AppendMenuW(menu, MF_STRING, 12, w!("堆个雪人"));
+    let _ = AppendMenuW(menu, MF_STRING, 13, w!("增加一棵圣诞树"));
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    add_check_item(menu, 20, cfg.snow_on_windows, w!("窗口顶部积雪"));
+    add_check_item(menu, 21, cfg.auto_clear, w!("自动铲雪车"));
+    add_check_item(menu, 22, cfg.snowballs_enabled, w!("雪球与雪人"));
+    add_check_item(menu, 23, cfg.buddies_enabled, w!("桌面伙伴"));
+    add_check_item(menu, 24, cfg.garlands_enabled, w!("圣诞彩灯"));
+    add_check_item(menu, 25, cfg.trees_enabled, w!("圣诞树"));
+    add_check_item(menu, 26, cfg.santa_enabled, w!("圣诞老人"));
+    add_check_item(menu, 27, cfg.show_over_fullscreen, w!("全屏应用上方显示"));
+    add_check_item(menu, 28, cfg.save_battery, w!("省电模式 (30fps)"));
+    add_check_item(menu, 29, autostart_enabled(), w!("开机自启"));
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    let _ = AppendMenuW(menu, MF_STRING, 30, w!("打开设置文件夹"));
     if busy {
         let status = if let Some(p) = progress {
             match &target_version {
@@ -1239,6 +1520,103 @@ unsafe fn show_tray_menu(hwnd: HWND) {
             if let Some(info) = with_app(|app| app.update_available.clone()).flatten() {
                 handle_update_action(hwnd, UpdateAction::Prompt(info));
             }
+        }
+        5 => {
+            with_app(|app| {
+                if let Some(s) = app.surfaces.first_mut() {
+                    s.toggle_panel();
+                }
+            });
+        }
+        10 => {
+            with_app(|app| {
+                if let Some(s) = app.surfaces.first_mut() {
+                    s.trigger_cleanup();
+                }
+            });
+        }
+        11 => {
+            with_app(|app| {
+                if let Some(s) = app.surfaces.first_mut() {
+                    s.shake_all_snow();
+                }
+            });
+        }
+        12 => {
+            with_app(|app| {
+                if let Some(s) = app.surfaces.first_mut() {
+                    s.spawn_snowman_now();
+                }
+            });
+        }
+        13 => {
+            with_app(|app| {
+                app.config.trees_enabled = true;
+                app.apply_config();
+                if let Some(s) = app.surfaces.first_mut() {
+                    s.spawn_extra_tree();
+                }
+            });
+        }
+        20 => {
+            with_app(|app| {
+                app.config.snow_on_windows = !app.config.snow_on_windows;
+                app.apply_config();
+            });
+        }
+        21 => {
+            with_app(|app| {
+                app.config.auto_clear = !app.config.auto_clear;
+                app.apply_config();
+            });
+        }
+        22 => {
+            with_app(|app| {
+                app.config.snowballs_enabled = !app.config.snowballs_enabled;
+                app.apply_config();
+            });
+        }
+        23 => {
+            with_app(|app| {
+                app.config.buddies_enabled = !app.config.buddies_enabled;
+                app.apply_config();
+            });
+        }
+        24 => {
+            with_app(|app| {
+                app.config.garlands_enabled = !app.config.garlands_enabled;
+                app.apply_config();
+            });
+        }
+        25 => {
+            with_app(|app| {
+                app.config.trees_enabled = !app.config.trees_enabled;
+                app.apply_config();
+            });
+        }
+        26 => {
+            with_app(|app| {
+                app.config.santa_enabled = !app.config.santa_enabled;
+                app.apply_config();
+            });
+        }
+        27 => {
+            with_app(|app| {
+                app.config.show_over_fullscreen = !app.config.show_over_fullscreen;
+                app.apply_config();
+            });
+        }
+        28 => {
+            with_app(|app| {
+                app.config.save_battery = !app.config.save_battery;
+                app.apply_config();
+            });
+        }
+        29 => {
+            set_autostart(!autostart_enabled());
+        }
+        30 => {
+            open_folder(&config::app_data_dir());
         }
         _ => {}
     }

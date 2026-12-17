@@ -2,6 +2,7 @@
 //! rendering / windowing modules as the main application.
 
 pub mod balls;
+pub mod config;
 pub mod log;
 pub mod render;
 pub mod single_instance;
